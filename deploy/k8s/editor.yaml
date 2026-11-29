@@ -22,6 +22,13 @@ metadata:
     app: editor
 spec:
   replicas: 2
+  # 롤링 업데이트: 새 파드가 준비된 뒤 기존 파드를 하나씩 교체
+  # 기본값 25%는 HPA로 파드가 4개 이상이면 새 파드 준비 전에 기존 파드를 내리므로 직접 지정
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
   selector:
     matchLabels:
       app: editor
