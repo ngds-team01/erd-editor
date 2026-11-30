@@ -8,7 +8,7 @@ CRDT 기반 고가용성 실시간 협업 ERD 편집기 (차세대분산시스�
 - `server/` : 편집 서버
 - `worker/` : 스냅샷 워커
 - `loadtest/` : 부하 봇, 수렴 검증
-- `deploy/` : kustomize, kind
+- `deploy/` : kustomize, kind, HPA
 - `monitoring/` : Prometheus, Grafana
 - `docs/` : contracts.md, ADR
 
@@ -67,3 +67,16 @@ make grafana # 대시보드 → http://localhost:3000/d/erd-editor (Ctrl+C로 �
 make reset   # 배포 삭제 + 데이터 초기화
 make down    # 클러스터 삭제
 ```
+
+**3. 자동 확장 (HPA)** (기본은 꺼짐)
+- WebSocket 연결 수에 따라 편집 서버 파드 2~8개 (파드당 30개 기준, HPA 허용 오차 10% 때문에 파드당 평균 33개를 넘으면 늘고 27개 아래로 내려가면 줄어듦)
+```bash
+make keda     # KEDA 설치 (클러스터마다 한 번)
+make hpa      # 켜기
+make hpa-off  # 끄기 → 파드 2개로 복귀
+kubectl --context kind-erd get hpa   # TARGETS = 파드당 평균 연결 수 / 30
+```
+- 실험 중 파드 수를 고정하려면 `make hpa-off`
+- 늘릴 때: 기존 연결은 옮기지 않음 (새 파드는 새 연결만 받음)
+- 줄일 때: 연결이 줄고 5분 뒤. 없어지는 파드의 연결은 자동 재접속
+- 켜 둔 채 `make deploy` 하면 파드 수가 잠깐 2개로 돌아감
