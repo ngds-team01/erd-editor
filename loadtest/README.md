@@ -6,6 +6,7 @@
 - 봇이 끊기면 다시 동기화될 때까지 걸린 시간(재접속 시간)을 봇마다 기록한다 (실험 2)
 - `--scenario restore`는 봇을 모두 내보낸 뒤 서버 데이터만으로 복원한 문서가 나가기 전과 같은지, 빠진 연산이 몇 개인지 확인한다 (실험 2)
 - `--docs`로 여러 문서를 동시에 편집하고 문서마다 수렴을 판정한다 (실험 3)
+- `--stages`로 접속자 수를 단계적으로 늘리며 단계마다 지연·편집 수를 따로 잰다 (실험 1·3)
 
 - 봇은 `client/`의 코드를 그대로 쓴다: 문서 모델(`model/`), 재접속 규칙(`sync/reconnect.ts`), awareness 형식(`sync/presence.ts`)
 - 그래서 봇은 브라우저 클라이언트와 같은 모양의 편집·awareness를 보내고, 같은 간격으로 재접속한다 (contracts 4.3)
@@ -31,6 +32,7 @@ npm run bot -- --bots 8 --duration 60 --probe --name try   # 지연 측정 + 결
 npm run bot -- --bots 4 --load-bots 94 --load-processes 3 --probe --name try-100   # 100명 (4 + 94 + 2)
 npm run bot -- --docs 20 --bots 5 --name try-20x5   # 문서 20개 × 5명
 npm run bot -- --scenario restore --bots 10 --restore-wait 5 --name try-restore   # 전원 이탈 후 복원
+npm run bot -- --bots 4 --probe --stages "10:60,50:60,100:60" --name try-stages   # 10 → 50 → 100명, 단계마다 60초
 ```
 
 `npm run bot -- ` 뒤에 옵션을 붙인다 (`--` 뒤부터 봇에 전달됨).
@@ -56,6 +58,11 @@ npm run bot -- --scenario restore --bots 10 --restore-wait 5 --name try-restore 
 | `--name` | `run` | 결과 폴더 이름 뒤에 붙는 이름 (영문, 숫자, `_`, `-`) |
 | `--scenario` | `converge` | `converge`: 편집 → 수렴 확인 → 관찰자 확인. `restore`: 수렴 확인 뒤 봇을 모두 내보내고 기다렸다가 관찰자 확인 (아래 "실험 2") |
 | `--restore-wait` | Enter를 누를 때까지 | `restore`에서 봇이 모두 나간 뒤 관찰자가 접속하기까지 기다리는 시간(초). 0을 줘도 1초는 기다림 (서버가 문서를 메모리에서 내릴 시간) |
+| `--stages` | 없음 | 단계 부하. `"접속자 수:유지 초"`를 쉼표로 이어 씀, 예: `"50:60,100:60,200:60"`. 접속자 수는 단계마다 늘어나야 함 (아래 "단계 부하") |
+| `--stage-by` | `load-bots` | (`--stages`만) 단계마다 늘리는 것. `load-bots`: 문서 하나에 부하 봇을 더함 (실험 1). `docs`: 같은 인원이 붙은 문서를 더함 (실험 3) |
+| `--load-per-process` | `30` | (`--stages --stage-by load-bots`만) 부하 프로세스 하나에 넣는 최대 부하 봇 수 |
+
+- `--stages`를 쓰면 `--docs`, `--load-bots`, `--load-processes`, `--duration`은 단계에서 정해지므로 함께 적으면 오류다. `--scenario restore`와도 함께 쓸 수 없다
 
 종료 코드: 모든 문서가 PASS면 0, 하나라도 FAIL이거나 오류가 나면 1.
 
@@ -68,6 +75,8 @@ npm run bot -- --scenario restore --bots 10 --restore-wait 5 --name try-restore 
 5. (`restore`만) 문서마다 봇 문서를 합친 상태(기대 상태)를 적어 두고, 모든 봇을 내보낸 뒤 `--restore-wait`초(또는 Enter까지) 기다림. 수렴하지 않은 문서가 있으면 이 단계를 건너뛰고 FAIL
 6. 문서마다 관찰자가 새로 접속해 서버가 가진 상태를 받고, 봇들과 해시 비교 → PASS / FAIL. `restore`면 기대 상태와 비교해 빠진 연산 수도 셈
 7. 결과 파일 저장
+
+`--stages`면 1~2를 단계마다 되풀이한다. 앞 단계의 봇은 다음 단계 봇이 접속하는 동안에도 계속 편집한다 (아래 "단계 부하").
 
 ### 출력 읽기
 
@@ -141,7 +150,8 @@ PASS · 문서 20개 모두 수렴 · 가장 늦은 문서 0.1초
 | `reconnects.csv` | 재접속 기록 원본, 끊김 한 번에 한 줄 (끊긴 시각 순): `bot`, `close_code`, `disconnected_at_ms`, `synced_at_ms`(epoch ms), `duration_ms`, `failed_attempts`, `doc` |
 | `restore.csv` | (`--scenario restore`만) 연산이 빠진 클라이언트마다 한 줄: `client`(Yjs clientID), `bot`(정식 봇·측정 봇이면 번호, 부하 봇이면 빈칸), `expected_clock`·`restored_clock`, `expected_deleted`·`restored_deleted`, `doc`. 빠진 것이 없으면 헤더만 |
 | `docs.csv` | 문서마다 한 줄: 봇 수, PASS 여부, 수렴, 편집 수, 지연 p95, 재접속 p95, 복원 결과. 문서가 하나여도 만든다 |
-| `summary.csv` | 이 실행의 요약 한 줄: 봇 수·속도·seed, 수렴 결과, 이벤트 루프, 부하 봇 합계(`load_*`, 바쁜 시간은 가장 바빴던 부하 프로세스 값), 경로별 보냄·받음·미도착·p50·p95·p99·최대, 재접속(`reconnect_*`), 복원(`scenario`, `restore_*`), 문서 수(`docs`, `docs_passed`) |
+| `summary.csv` | 이 실행의 요약 한 줄: 봇 수·속도·seed, 수렴 결과, 이벤트 루프, 부하 봇 합계(`load_*`, 바쁜 시간은 가장 바빴던 부하 프로세스 값), 경로별 보냄·받음·미도착·p50·p95·p99·최대, 재접속(`reconnect_*`), 복원(`scenario`, `restore_*`), 문서 수(`docs`, `docs_passed`), 단계 부하(`stages`, `stage_by`, `first_over_limit_stage`, `first_over_limit_users`, `max_actions_per_s`) |
+| `stages.csv` | (`--stages`만) 단계마다 한 줄: 구간 시각, 편집 수, 끊김, 경로별 지연, 기준 초과 여부 (아래 "단계 부하") |
 
 - `summary.csv`는 `--probe`를 끈 실행도, `converge`·`restore`도, 문서 수가 달라도 열 순서가 같다 (해당 없는 칸은 빈칸). 여러 실행을 모을 때 첫 파일의 헤더 아래에 다른 파일의 둘째 줄만 이어 붙이면 된다
 - 이전 실행(#55 )의 파일과 비교할 때: 새 열은 모두 맨 뒤에 붙였으므로 앞쪽 열의 위치는 같다
@@ -240,9 +250,110 @@ curl -s localhost:9001/metrics | grep '^editor_docs'
 **표본 수**: 측정값은 `--probe-interval`마다 1개(기본 초당 5개)라 30초 실행이면 약 150개다.
 p50·p95는 충분하지만 p99는 맨 위 1~2개 값으로 정해져 실행마다 흔들린다. p99를 보고하려면 `--duration 120`(약 600개) 이상으로 돌린다 (실험 1의 180초면 약 900개).
 
+## 단계 부하
+
+`--stages`는 한 번의 실행 안에서 접속자 수를 단계적으로 늘리고, 단계마다 지연·편집 수를 따로 잰다.
+접속자 수를 어디까지 늘리면 지연 목표(update p95 ≤ 200ms)를 넘는지, HPA가 켜져 있으면 파드가 언제 늘어나는지를 한 실행으로 본다.
+
+```bash
+# 실험 1 모양: 문서 하나에 부하 봇을 더함 (--stage-by load-bots, 기본)
+npm run bot -- --bots 4 --probe --stages "10:60,50:60,100:60" --name try-stages
+# 실험 3 모양: 문서 하나에 5명(--bots 3 + 측정 봇 2)씩, 문서를 10 → 20 → 40개로 더함
+npm run bot -- --bots 3 --probe --stage-by docs --stages "50:60,100:60,200:60" --name try-stages-docs
+```
+
+**단계를 채우는 방법**
+- `load-bots`: 정식 봇(`--bots`)과 측정 봇(`--probe`면 2개)은 첫 단계부터 있고, 나머지 접속자를 부하 봇으로 채운다
+  - 위 첫 줄: 처음부터 6명 → 단계 1에 부하 봇 4개, 단계 2에 40개, 단계 3에 50개를 더함
+  - 단계마다 늘어난 부하 봇만 새 부하 프로세스로 띄운다. 프로세스 하나에 `--load-per-process`(기본 30)개 이하로 고르게 나눈다 (예: 40개 → 20 · 20, 50개 → 25 · 25)
+  - 첫 단계 접속자는 처음부터 있는 인원(`--bots` + 측정 봇) 이상이어야 한다
+- `docs`: 문서 하나의 인원(`--bots` + 측정 봇)이 같고, 단계마다 문서를 더한다. 접속자 수는 문서 하나의 인원의 배수여야 한다
+  - 문서 ID는 `--docs`와 같이 `{--doc}-1`, `-2` …를 이어 쓴다
+- 봇을 빼지는 않으므로 접속자 수는 단계마다 늘어나야 한다
+- `--bots`는 모든 단계에 같으므로 가장 큰 단계 기준으로 정한다 (위 "봇 수 정하기": 200명까지 가면 2개)
+
+**단계 구간**
+- 단계마다 새 봇이 모두 첫 동기화를 마치고 편집을 시작한 순간부터 유지 시간이 끝날 때까지가 그 단계의 구간이다. `단계 N 시작` 줄이 구간 시작이다
+- 새 봇이 접속하는 동안(앞 단계 끝 ~ 다음 단계 시작)은 어느 단계에도 들어가지 않는다. 그동안에도 앞 단계 봇은 계속 편집한다
+- 지연은 **보낸 시각**이 구간 안(시작 포함, 끝 제외)인 측정만 그 단계로 센다. 다음 단계에 늦게 도착해도 보낸 단계에 들어간다
+- 편집 수는 구간 앞뒤의 누적 편집 수 차이다 (정식 봇 + 부하 봇, 측정 봇 제외). 부하 프로세스는 편집을 멈추지 않고 합계만 보낸다
+- 수렴 확인과 관찰자 확인은 마지막 단계가 끝난 뒤 한 번 한다
+
+**출력** (숫자는 모양만 보인 예시)
+
+```
+단계 부하 · 접속자 10 → 50 → 100명 · 단계마다 60초 · 봇당 초당 1회 · seed 482913
+  늘리는 것: 부하 봇 (문서 loadtest-1796000000000, 봇 4개 + 측정 봇 2개는 처음부터)
+단계 1/3 · 접속자 10명으로 늘리는 중 (문서 +1개 · 부하 봇 +4개 · 부하 프로세스 +1개)
+봇 6개 + 부하 봇 4개(부하 프로세스 1개) 동기화 완료, 편집 시작
+단계 1 시작 · 60초 유지
+  단계 1 · 10초 · 편집 35회
+  …
+단계 2/3 · 접속자 50명으로 늘리는 중 (부하 봇 +40개 · 부하 프로세스 +2개)
+단계 2 시작 · 60초 유지
+…
+단계별 결과 (지연 기준: update p95 ≤ 200ms)
+  단계 1 · 접속자 10명 · 60초 · 편집 410회 (초당 6.8) · 끊김 0회 · update p50 4.1ms · p95 9.8ms · p99 14.0ms · 미도착 0개 · awareness p95 21.3ms
+  단계 2 · 접속자 50명 · 60초 · 편집 2060회 (초당 34.3) · 끊김 0회 · update p50 12.5ms · p95 48.2ms · p99 80.1ms · 미도착 0개 · awareness p95 66.0ms
+  단계 3 · 접속자 100명 · 60초 · 편집 4050회 (초당 67.5) · 끊김 0회 · update p50 95.0ms · p95 231.4ms · p99 310.2ms · 미도착 0개 · awareness p95 250.7ms
+update p95가 200ms를 넘은 첫 단계: 단계 3 (접속자 100명)
+```
+
+- 진행 줄(`단계 1 · 10초 · 편집 35회`)의 시간은 첫 단계 편집 시작부터 잰 값이고, 편집 수는 측정 프로세스의 정식 봇(`--bots`)만 센 누적 값이다. 단계별 편집 수(부하 봇 포함)는 `단계별 결과`에서 본다
+- 단계 하나에서 보낸 측정이 있는데 하나도 받지 못했으면 `받은 측정 없음`으로 나오고, 기준을 넘은 것으로 본다 (p95를 구할 수 없을 만큼 밀린 상태)
+- `--probe`를 끄면 지연과 기준 판정 없이 편집 수·끊김만 나온다
+
+**결과 파일**
+- `stages.csv`: 단계마다 한 줄
+
+  | 열 | 내용 |
+  | --- | --- |
+  | `stage`, `users`, `docs`, `load_bots`, `hold_s` | 계획: 단계 번호(1부터), 접속자 수, 그때까지의 문서 수·부하 봇 수, 유지 시간 |
+  | `started_at`, `ended_at` | 구간 시작·끝 (ISO, UTC). 파드 수 변화와 맞춰 볼 때 쓴다 |
+  | `started_at_ms`, `ended_at_ms` | 같은 시각의 epoch ms. `samples.csv`의 `sent_at_ms`로 표본을 단계별로 나눌 때 쓴다 (시작 포함, 끝 제외) |
+  | `duration_s` | 실제 구간 길이 (타이머 때문에 `hold_s`보다 조금 길 수 있음) |
+  | `actions`, `actions_per_s`, `disconnects` | 구간 동안의 편집 수, 초당 편집 수, 끊김 수 |
+  | `update_*`, `awareness_*` | 경로별 `sent`, `received`, `missing`, `p50_ms`, `p95_ms`, `p99_ms`, `max_ms` (`--probe`를 껐으면 빈칸) |
+  | `over_limit` | update가 기준을 넘었으면 `true` (`--probe`를 껐으면 빈칸) |
+
+- `summary.csv`의 단계 열 (단계 없는 실행은 빈칸)
+  - `stages`, `stage_by`: 단계 수, 늘린 것
+  - `first_over_limit_stage`, `first_over_limit_users`: update p95가 200ms를 넘은 첫 단계와 그 접속자 수. 모두 기준 안이면 빈칸
+  - `max_actions_per_s`: 단계 중 가장 큰 초당 편집 수 (서버가 처리한 최대 편집량)
+- `summary.csv`의 나머지 열은 실행 전체 값이다. `docs`·`load_bots`는 마지막 단계 값, `duration_s`는 유지 시간의 합이고, 지연은 단계 사이 접속 구간의 표본까지 포함한다
+- 단계별 지연도 `samples.csv`의 `latency_ms`로 다시 계산하면 같은 값이 나온다
+
+### HPA와 함께 보기
+
+HPA를 켜 두고(저장소 최상위 README "자동 확장") 단계 부하를 돌리면, 접속자가 늘어난 단계와 파드가 늘어난 시각을 비교할 수 있다.
+
+```bash
+# 저장소 최상위 Makefile (loadtest 안에서는 -C ..)
+make -C .. keda   # 클러스터마다 한 번
+make -C .. hpa
+
+# 터미널 2: 5초마다 UTC 시각과 편집 서버 파드 수(전체/준비됨)를 적음 (끝나면 Ctrl+C)
+while true; do
+  echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) $(kubectl --context kind-erd get deploy editor -o jsonpath='{.status.replicas}/{.status.readyReplicas}')"
+  sleep 5
+done | tee hpa-replicas.log
+
+# 터미널 1
+npm run bot -- --bots 3 --probe --stage-by docs --stages "50:180,100:180,200:180" --name exp3-hpa
+```
+
+- `hpa-replicas.log`의 시각과 `stages.csv`의 `started_at`·`ended_at`은 둘 다 UTC라 그대로 비교한다. Grafana(`파드별 연결 수` 패널)는 브라우저 시간대(한국이면 UTC+9)로 보이므로 9시간을 빼서 맞춘다
+- 파드 수는 연결 수가 기준(파드당 평균 30, 허용 오차 때문에 실제로는 33 초과)을 넘은 뒤 바로 늘지 않는다. Prometheus 수집 주기, HPA가 값을 확인하는 주기(기본 15초), 새 파드가 준비되는 시간이 더해진다
+  - kind 클러스터 예 (`--stage-by docs --stages "50:120,100:120,150:120"`): 100명 단계 시작 4초 뒤 3개, 20초 뒤 4개 / 150명 단계 시작 14초 뒤 5개
+- 새 파드는 새 연결만 받는다 (기존 연결은 옮기지 않음). 단계에서 더한 봇은 파드가 늘기 전에 이미 접속을 마치므로, **늘어난 파드는 다음 단계에서 더한 봇부터 받는다**
+  - 위 예에서 100명 단계의 봇은 모두 기존 파드 2개에 붙었고(파드당 18 → 47, 32 → 53), 그때 늘어난 파드 2개는 150명 단계의 봇(40개, 10개)을 받았다. 마지막에 늘어난 파드는 연결을 받지 못했다
+  - 그래서 파드가 늘어난 효과는 다음 단계의 지연에 나타난다. 마지막 단계에서 늘어난 파드는 받을 봇이 없으므로, 그 파드 수까지 보려면 단계를 하나 더 둔다
+  - 파드별 연결 수는 Grafana `파드별 연결 수` 패널이나 `editor_ws_connections`로 본다
+- HPA로 파드 수가 바뀌는 실행과 파드 수를 고정한 실행(`make hpa-off`)을 같은 `--stages`로 돌려 단계별 지연을 비교한다
+
 ## 실험별 실행
 
-실험 조건(접속자 수, 반복 횟수, 목표 값)은 제안서를 따른다. 아래는 지금 봇 기능(#55 , #56 )으로 할 수 있는 범위다.
+실험 조건(접속자 수, 반복 횟수, 목표 값)은 제안서를 따른다. 아래는 지금 봇 기능(#55 , #56 , #57 )으로 할 수 있는 범위다.
 
 ### 실험 1. 접속자 수별 동기화 지연
 
@@ -269,6 +380,17 @@ kubectl --context kind-erd scale deployment/editor --replicas=1
 npm run bot -- --bots 8 --rate 1 --duration 180 --probe --name exp1-local-10
 kubectl --context kind-erd scale deployment/editor --replicas=2
 ```
+
+네 접속자 수를 한 실행에서 단계로 돌릴 수도 있다 (위 "단계 부하"). `--bots`는 모든 단계에 같으므로 200명 기준인 2로 둔다.
+
+```bash
+# 처음부터 4명(--bots 2 + 측정 봇 2), 부하 봇 6 → 46 → 96 → 196개
+npm run bot -- --bots 2 --rate 1 --probe --receiver-url ws://localhost:9001/ws --stages "10:180,50:180,100:180,200:180" --name exp1-shared-stages
+```
+
+- 단계별 p95는 `stages.csv`, 기준을 넘은 첫 단계는 `summary.csv`의 `first_over_limit_users`로 본다
+- 따로 돌린 실행과 달리 앞 단계에서 만든 테이블이 문서에 남아 있어, 뒤 단계일수록 문서가 크다. 접속자 수마다 새 문서에서 잰 값이 필요하면 위처럼 따로 돌린다
+- 부하 프로세스는 단계마다 늘어난 만큼 더해져 200명 단계에서 9개다 (`--load-per-process`로 조절)
 
 - 실행마다 `editor_docs{mode="shared"}`가 1인지 확인하고 (위 "받는 봇을 다른 파드에 붙이기"), 아니면 그 실행은 버린다
 - `summary.csv`의 `update_p95_ms`, `awareness_p95_ms`와 함께 `event_loop_utilization`(측정 프로세스), `load_event_loop_utilization_max`(부하 프로세스), `load_actions`(요청한 편집을 다 했는지)를 본다 (위 "측정값을 믿어도 되는지")
@@ -433,24 +555,34 @@ npm run bot -- --docs 20 --bots 3 --rate 1 --duration 180 --probe --name exp3-ad
 - 문서마다 홈 파드가 다르므로 adaptive에서는 대부분의 문서가 LOCAL이어야 한다. Grafana의 `editor_docs{mode}`로 LOCAL/SHARED 비율을 확인한다
 - 봇 하나는 자기 문서의 편집만 받으므로, 같은 접속자 수라도 문서 하나일 때보다 측정 프로세스가 훨씬 덜 바쁘다 (위 "봇 수 정하기"의 `--bots` 기준은 문서 하나일 때). 그래도 `event_loop_utilization`은 확인한다
 - 부하 봇(`--load-bots`)은 아직 `--docs 1`에서만 쓸 수 있다
-- 접속자 수를 단계적으로 늘리는 부하는 아직 없다 (#57 에서 추가)
+
+**스케일아웃**: 문서를 단계마다 더해 접속자를 늘리고, 단계별 지연과 HPA의 파드 수 변화를 함께 본다 (위 "단계 부하", "HPA와 함께 보기").
+
+```bash
+make -C .. hpa   # 저장소 최상위 Makefile. 파드 수를 고정해 비교할 때는 make -C .. hpa-off
+# 문서당 5명(--bots 3 + 측정 봇 2), 문서 10 → 20 → 40개 = 50 → 100 → 200명
+npm run bot -- --bots 3 --rate 1 --probe --stage-by docs --stages "50:180,100:180,200:180" --name exp3-adaptive-stages
+```
+
+- 같은 `--stages`를 `PROPAGATION_MODE` 두 가지로 돌려 단계별 지연(`stages.csv`)과 `max_actions_per_s`를 비교한다
 - Redis 명령 수(`INFO commandstats`), Redis CPU, HAProxy 임의 분산 설정은 loadtest 밖(인프라)에서 준비한다
 
 ## 개발
 
 ```bash
-npm test           # 테스트 (편집·수렴, 재접속 규칙·시간, 복원 비교, 문서 묶음, 지연 측정, 이벤트 루프, 결과 파일, 부하 봇·부하 프로세스는 테스트 안의 작은 서버로)
+npm test           # 테스트 (편집·수렴, 재접속 규칙·시간, 복원 비교, 문서 묶음, 지연 측정, 이벤트 루프, 결과 파일, 단계 부하 계산, 부하 봇·부하 프로세스는 테스트 안의 작은 서버로)
 npm run typecheck  # 타입 검사 (client 코드 포함)
 ```
 
 | 파일 | 역할 |
 | --- | --- |
-| `src/index.ts` | 옵션 읽기, 실행 순서, 출력, 전원 이탈 단계 |
+| `src/index.ts` | 옵션 읽기, 실행 순서(단계마다 봇 더하기 포함), 출력, 전원 이탈 단계 |
+| `src/stages.ts` | 단계 부하 계산: `--stages` 읽기, 단계마다 더할 봇·문서, 단계 구간별 지연, 기준을 넘은 첫 단계 |
 | `src/docGroup.ts` | 문서 하나에 딸린 봇 묶음: 편집하는 봇, 측정 봇, 관찰자, 봇 번호 |
 | `src/bot.ts` | 봇 1개 (`--bots`): 접속, 받은 편집 반영, 무작위 편집, awareness, 재접속 |
 | `src/lightBot.ts` | 부하 봇 1개 (`--load-bots`): 받은 편집은 반영하지 않고 버림, 나머지는 `bot.ts`와 같음 |
 | `src/editLoop.ts` | 두 봇이 같이 쓰는 편집 반복 |
-| `src/loadProcess.ts` | 부하 프로세스를 띄우고 시작·멈춤·통계를 주고받음 (측정 프로세스 쪽) |
+| `src/loadProcess.ts` | 부하 프로세스를 띄우고 시작·멈춤·통계, 편집 중 누적 합계를 주고받음 (측정 프로세스 쪽) |
 | `src/loadWorker.ts` | 부하 프로세스 진입점 |
 | `src/actions.ts` | 무작위 편집 고르기·실행 (측정용 테이블 제외) |
 | `src/converge.ts` | 해시 비교로 수렴 판정 |
