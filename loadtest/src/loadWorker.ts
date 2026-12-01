@@ -1,5 +1,6 @@
 // 부하 프로세스 진입점: 측정 프로세스(index.ts)가 child_process.fork로 띄움 (loadProcess.ts)
 // 가벼운 봇 여러 개를 만들어 측정 프로세스의 지시(start·stop)대로 편집하고, 멈추면 통계를 보고한 뒤 종료
+// 편집 중에 counts를 받으면 편집은 그대로 두고 그때까지의 합계만 보고 (단계 부하)
 //
 // 왜 따로 프로세스인가: 봇 수십 개가 받는 메시지를 처리하느라 바쁜 스레드에 받는 봇(지연 측정)이 같이 있으면
 // 받은 메시지가 차례를 기다려 측정 지연이 부풀려짐 → 부하 봇은 다른 프로세스(다른 스레드)에서 돌림
@@ -7,7 +8,7 @@ import { startEventLoopMonitor } from './eventLoop'
 import type { EventLoopSummary } from './eventLoop'
 import { createLightBot } from './lightBot'
 import type { LightBot } from './lightBot'
-import type { FromWorker, LoadStats, LoadWorkerOptions, ToWorker } from './loadProcess'
+import type { FromWorker, LoadCounts, LoadStats, LoadWorkerOptions, ToWorker } from './loadProcess'
 
 // 측정 프로세스가 실행 인자로 넘긴 옵션 (JSON 문자열 하나)
 const options = JSON.parse(process.argv[2] ?? '{}') as LoadWorkerOptions
@@ -53,26 +54,30 @@ async function prepare(): Promise<void> {
   await Promise.all(bots.map((bot) => bot.waitSynced(options.syncTimeoutMs)))
 }
 
-// 편집을 멈추고 통계를 모은 뒤 접속을 닫음
-async function finish(): Promise<LoadStats> {
-  await Promise.all(bots.map((bot) => bot.stop()))
-  const eventLoop = stopEventLoopMonitor?.() ?? null
+// 봇들의 지금까지 합계, 편집 중에 불러도 봇을 건드리지 않음
+function collectCounts(): LoadCounts {
   const sum = (pick: (bot: LightBot) => number) => bots.reduce((total, bot) => total + pick(bot), 0)
-  const actions: LoadStats['actions'] = {}
+  const actions: LoadCounts['actions'] = {}
   for (const bot of bots) {
-    for (const [action, count] of Object.entries(bot.stats.actions) as [keyof LoadStats['actions'], number][]) {
+    for (const [action, count] of Object.entries(bot.stats.actions) as [keyof LoadCounts['actions'], number][]) {
       actions[action] = (actions[action] ?? 0) + count
     }
   }
-  const stats: LoadStats = {
+  return {
     bots: bots.length,
     actions,
     updatesSent: sum((bot) => bot.stats.updatesSent),
     messagesReceived: sum((bot) => bot.stats.messagesReceived),
     bytesReceived: sum((bot) => bot.stats.bytesReceived),
     disconnects: sum((bot) => bot.stats.disconnects),
-    eventLoop,
   }
+}
+
+// 편집을 멈추고 통계를 모은 뒤 접속을 닫음
+async function finish(): Promise<LoadStats> {
+  await Promise.all(bots.map((bot) => bot.stop()))
+  const eventLoop = stopEventLoopMonitor?.() ?? null
+  const stats: LoadStats = { ...collectCounts(), eventLoop }
   bots.forEach((bot) => bot.destroy())
   return stats
 }
@@ -82,6 +87,10 @@ process.on('message', (message: ToWorker) => {
     // 이 프로세스의 바쁜 시간도 편집 구간만 잼 (측정 프로세스와 같은 구간)
     stopEventLoopMonitor = startEventLoopMonitor()
     bots.forEach((bot) => bot.start())
+    return
+  }
+  if (message.type === 'counts') {
+    report({ type: 'counts', counts: collectCounts() })
     return
   }
   if (message.type === 'stop') {
