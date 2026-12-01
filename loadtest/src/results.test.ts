@@ -7,8 +7,19 @@ import path from 'node:path'
 import { describe, it } from 'node:test'
 import { createProbeLog } from './probe'
 import { createRandom } from './random'
-import { docsCsv, reconnectsCsv, restoreCsv, samplesCsv, saveRun, summaryCsv, timestampForDir, toCsv } from './results'
+import {
+  docsCsv,
+  reconnectsCsv,
+  restoreCsv,
+  samplesCsv,
+  saveRun,
+  stagesCsv,
+  summaryCsv,
+  timestampForDir,
+  toCsv,
+} from './results'
 import type { DocRecord, RestoreRecord, RunRecord } from './results'
+import type { StagePlan, StageRecord } from './stages'
 import { percentile } from './stats'
 
 // 문서 하나의 기록, 기본값은 PASS한 문서
@@ -43,6 +54,7 @@ function record(overrides: Partial<RunRecord> = {}): RunRecord {
     eventLoop: { utilization: 0.05, lagP50Ms: 0.1, lagP99Ms: 0.5, lagMaxMs: 2 },
     scenario: 'converge',
     docs: [doc()],
+    stages: [],
     ...overrides,
   }
 }
@@ -287,8 +299,8 @@ describe('여러 문서', () => {
     assert.equal(column(rows, 'update_received'), '4')
     // 표본 1, 2, 3, 4의 p50
     assert.equal(column(rows, 'update_p50_ms'), '2.5')
-    assert.deepEqual(rows[0].slice(-2), ['docs', 'docs_passed'])
-    assert.deepEqual(rows[1].slice(-2), ['2', '1'])
+    assert.equal(column(rows, 'docs'), '2')
+    assert.equal(column(rows, 'docs_passed'), '1')
     // 문서가 하나인 실행과 열 순서가 같음
     assert.deepEqual(rows[0], parseCsv(summaryCsv(record()))[0])
   })
@@ -314,6 +326,119 @@ describe('여러 문서', () => {
       rows.slice(1).map((row) => row[row.length - 1]),
       ['a', 'a', 'b', 'b'],
     )
+  })
+})
+
+describe('단계 부하', () => {
+  // 단계 계획, 이 테스트에서는 접속자·문서·부하 봇 수와 유지 시간만 씀
+  const plan = (index: number, users: number, docs: number, loadBots: number): StagePlan => ({
+    index,
+    users,
+    holdSec: 10,
+    docs,
+    loadBots,
+    newDocs: 0,
+    newLoadProcesses: [],
+  })
+  // 지연(update·awareness)은 stagesCsv가 기록에서 다시 계산하므로 null로 둠
+  const stage = (stagePlan: StagePlan, startedAt: number, endedAt: number, actions: number): StageRecord => ({
+    plan: stagePlan,
+    window: { startedAt, endedAt },
+    actions,
+    disconnects: stagePlan.index - 1,
+    update: null,
+    awareness: null,
+  })
+  // 단계 1: 1000~11000ms (10초, 편집 50회), 단계 2: 12000~22000ms (10초, 편집 120회)
+  const stages = [stage(plan(1, 10, 1, 4), 1_000, 11_000, 50), stage(plan(2, 50, 1, 44), 12_000, 22_000, 120)]
+  // update 기록: 단계 1에 10ms·20ms, 단계 2에 250ms 하나와 못 받은 것 하나, 단계 밖(11500)에 하나
+  function updateLog() {
+    const log = createProbeLog('update')
+    const entries: [number, number | null][] = [
+      [2_000, 2_010],
+      [3_000, 3_020],
+      [11_500, 11_505],
+      [13_000, 13_250],
+      [14_000, null],
+    ]
+    entries.forEach(([sentAt, receivedAt], seq) => {
+      log.markSent(seq, sentAt)
+      if (receivedAt !== null) {
+        log.markReceived(seq, receivedAt)
+      }
+    })
+    return log
+  }
+  const staged = (overrides: Partial<RunRecord> = {}) =>
+    record({
+      options: { bots: 4, rate: 1, durationSec: 20, seed: 42, stageBy: 'load-bots' },
+      docs: [doc({ logs: [updateLog()] })],
+      stages,
+      ...overrides,
+    })
+
+  it('stages.csv: 단계마다 한 줄, 시각은 ISO와 ms 둘 다, 지연은 보낸 시각이 단계 안인 측정만', () => {
+    const rows = parseCsv(stagesCsv(staged()))
+    assert.equal(rows.length, 3)
+    const value = (row: number, name: string) => rows[row][rows[0].indexOf(name)]
+    assert.equal(value(1, 'stage'), '1')
+    assert.equal(value(1, 'users'), '10')
+    assert.equal(value(2, 'load_bots'), '44')
+    assert.equal(value(1, 'started_at'), '1970-01-01T00:00:01.000Z')
+    assert.equal(value(1, 'ended_at_ms'), '11000')
+    assert.equal(value(1, 'duration_s'), '10')
+    assert.equal(value(1, 'actions_per_s'), '5')
+    assert.equal(value(2, 'actions_per_s'), '12')
+    assert.equal(value(2, 'disconnects'), '1')
+    // 단계 1: 10ms, 20ms (11500에 보낸 것은 어느 단계에도 안 들어감)
+    assert.equal(value(1, 'update_sent'), '2')
+    assert.equal(value(1, 'update_p50_ms'), '15')
+    assert.equal(value(1, 'update_max_ms'), '20')
+    assert.equal(value(1, 'over_limit'), 'false')
+    // 단계 2: 250ms 하나 + 못 받은 것 하나
+    assert.equal(value(2, 'update_sent'), '2')
+    assert.equal(value(2, 'update_received'), '1')
+    assert.equal(value(2, 'update_missing'), '1')
+    assert.equal(value(2, 'update_p95_ms'), '250')
+    assert.equal(value(2, 'over_limit'), 'true')
+    // 기록이 없는 경로는 빈칸
+    assert.equal(value(1, 'awareness_sent'), '')
+  })
+
+  it('summary.csv: 단계 수, 늘린 것, 기준을 넘은 첫 단계, 가장 많은 초당 편집 수', () => {
+    const rows = parseCsv(summaryCsv(staged()))
+    assert.equal(column(rows, 'stages'), '2')
+    assert.equal(column(rows, 'stage_by'), 'load-bots')
+    assert.equal(column(rows, 'first_over_limit_stage'), '2')
+    assert.equal(column(rows, 'first_over_limit_users'), '50')
+    assert.equal(column(rows, 'max_actions_per_s'), '12')
+  })
+
+  it('측정을 끈 단계 부하는 지연 칸과 기준 판정이 빈칸', () => {
+    const run = staged({ docs: [doc()] })
+    const stageRows = parseCsv(stagesCsv(run))
+    assert.equal(stageRows[1][stageRows[0].indexOf('update_p95_ms')], '')
+    assert.equal(stageRows[1][stageRows[0].indexOf('over_limit')], '')
+    const rows = parseCsv(summaryCsv(run))
+    assert.equal(column(rows, 'first_over_limit_stage'), '')
+    assert.equal(column(rows, 'max_actions_per_s'), '12')
+  })
+
+  it('단계 없는 실행은 단계 열이 빈칸이고, 열 순서는 단계 부하와 같음', () => {
+    const plain = parseCsv(summaryCsv(record()))
+    assert.equal(column(plain, 'stages'), '')
+    assert.equal(column(plain, 'max_actions_per_s'), '')
+    assert.deepEqual(plain[0], parseCsv(summaryCsv(staged()))[0])
+  })
+
+  it('stages.csv는 단계 부하에서만 저장', () => {
+    const root = mkdtempSync(path.join(tmpdir(), 'loadtest-results-'))
+    try {
+      assert.ok(readdirSync(saveRun(staged(), root)).includes('stages.csv'))
+      assert.ok(!readdirSync(saveRun(record(), root)).includes('stages.csv'))
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
   })
 })
 

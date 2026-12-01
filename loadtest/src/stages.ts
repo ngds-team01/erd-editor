@@ -3,7 +3,7 @@
 // 실제로 봇을 띄우고 시간을 재는 일은 index.ts가 함
 //
 //   --stages "10:180,50:180,100:180"  = 10명으로 180초 → 50명으로 180초 → 100명으로 180초
-import type { ProbeLog } from './probe'
+import type { ProbeLog, ProbeSample } from './probe'
 import { summarize } from './stats'
 import type { LatencySummary } from './stats'
 
@@ -179,23 +179,31 @@ export type StageLatency = {
 // 보낸 시각이 구간 안(시작 포함, 끝 제외)인 측정만 이 단계로 셈
 // 늦게 도착한 표본도 보낸 단계에 들어감: 부하가 큰 단계의 지연이 다음 단계로 넘어가지 않게
 // logs: 문서마다의 같은 경로 기록 (여러 문서면 모두 합침)
-export function stageLatency(logs: readonly ProbeLog[], window: StageWindow): StageLatency {
+// latencyOf: 표본에서 지연 값을 꺼내는 방법, results.ts는 samples.csv에 쓴 값(반올림)으로 계산하려고 바꿔 넘김
+export function stageLatency(
+  logs: readonly ProbeLog[],
+  window: StageWindow,
+  latencyOf: (sample: ProbeSample) => number = (sample) => sample.latencyMs,
+): StageLatency {
   const inWindow = (at: number) => at >= window.startedAt && at < window.endedAt
   const sent = logs.reduce((sum, log) => sum + log.sentTimes().filter(inWindow).length, 0)
   const latencies = logs.flatMap((log) =>
     log
       .samples()
       .filter((sample) => inWindow(sample.sentAt))
-      .map((sample) => sample.latencyMs),
+      .map(latencyOf),
   )
   return { sent, received: latencies.length, missing: sent - latencies.length, summary: summarize(latencies) }
 }
 
-// 지연 기준을 넘은 첫 단계의 번호(0부터), 모두 기준 안이면 null
+// 단계 하나가 지연 기준을 넘었는지
 // 보낸 것이 있는데 하나도 받지 못한 단계도 넘은 것으로 봄 (p95를 구할 수 없을 만큼 밀린 상태)
+export function isOverLimit(stage: StageLatency, limitMs: number = P95_LIMIT_MS): boolean {
+  return stage.summary.count === 0 ? stage.sent > 0 : stage.summary.p95 > limitMs
+}
+
+// 지연 기준을 넘은 첫 단계의 번호(0부터), 모두 기준 안이면 null
 export function firstStageOverLimit(stages: readonly StageLatency[], limitMs: number = P95_LIMIT_MS): number | null {
-  const index = stages.findIndex((stage) =>
-    stage.summary.count === 0 ? stage.sent > 0 : stage.summary.p95 > limitMs,
-  )
+  const index = stages.findIndex((stage) => isOverLimit(stage, limitMs))
   return index === -1 ? null : index
 }

@@ -1,10 +1,11 @@
 // 실행 결과를 파일로 저장 (제안서: 원본 CSV · 커밋 SHA · 설정을 함께 보관)
-// 실행마다 results/{날짜-시각}-{이름}/ 폴더에 다섯 파일(restore 실행은 여섯 파일)을 만듦
+// 실행마다 results/{날짜-시각}-{이름}/ 폴더에 다섯 파일을 만듦 (restore 실행은 restore.csv, 단계 부하는 stages.csv가 더 있음)
 //   settings.json:  무엇으로 돌렸나 (인자, seed, 서버 주소, 커밋 SHA, 시작·종료 시각)
 //   samples.csv:    지연 측정값 원본, 한 줄에 하나
 //   reconnects.csv: 재접속 기록 원본, 끊김 한 번에 한 줄
 //   restore.csv:    (--scenario restore만) 연산이 빠진 클라이언트, 한 줄에 하나, 빠진 것이 없으면 헤더만
 //   docs.csv:       문서마다 요약 한 줄 (--docs, 문서가 하나면 한 줄)
+//   stages.csv:     (--stages만) 단계마다 한 줄: 시작·끝 시각, 편집 수, 지연
 //   summary.csv:    이 실행의 요약 한 줄, 열 순서가 항상 같아 여러 실행의 줄을 이어 붙여 비교할 수 있음
 // samples·reconnects·restore.csv는 맨 뒤 doc 열에 어느 문서의 기록인지 적음 (이전 실행 파일과 앞쪽 열 순서가 같게 맨 뒤에 둠)
 import { execFileSync } from 'node:child_process'
@@ -16,6 +17,8 @@ import type { LoadStats } from './loadProcess'
 import type { ProbeLog, ProbePath } from './probe'
 import type { ReconnectSample } from './reconnectTime'
 import type { LossReport } from './restore'
+import { firstStageOverLimit, isOverLimit, stageLatency } from './stages'
+import type { StageLatency, StageRecord } from './stages'
 import { summarize } from './stats'
 import type { LatencySummary } from './stats'
 
@@ -47,6 +50,8 @@ export type RunRecord = {
   scenario: string
   // 문서마다의 기록, 문서 순서대로 (--docs 1이면 하나)
   docs: DocRecord[]
+  // 단계 부하(--stages)의 단계마다의 기록, 단계 없는 실행은 빈 배열
+  stages: StageRecord[]
 }
 
 // 문서 하나의 기록
@@ -243,6 +248,92 @@ export function docsCsv(docs: readonly DocRecord[]): string {
   )
 }
 
+// 단계마다 경로별 지연, samples.csv에 쓴 값(반올림)으로 계산해 스프레드시트로 다시 계산한 값과 같게 함 (latencySummary와 같은 이유)
+// 측정을 끈 실행은 경로마다 null
+function stageLatencies(record: RunRecord): Record<ProbePath, StageLatency | null>[] {
+  const logsOf = (probePath: ProbePath) =>
+    record.docs.flatMap((doc) => doc.logs.filter((log) => log.path === probePath))
+  return record.stages.map((stage) => {
+    const of = (probePath: ProbePath) => {
+      const logs = logsOf(probePath)
+      return logs.length > 0 ? stageLatency(logs, stage.window, (sample) => ms(sample.latencyMs)) : null
+    }
+    return { update: of('update'), awareness: of('awareness') }
+  })
+}
+
+// 단계 구간의 실제 길이(초), 계획한 유지 시간보다 조금 길 수 있음 (타이머 지연)
+function stageSeconds(stage: StageRecord): number {
+  return (stage.window.endedAt - stage.window.startedAt) / 1000
+}
+
+// stages.csv: 단계마다 한 줄 (--stages)
+// 시작·끝 시각은 ISO(UTC)와 epoch ms 둘 다: ISO는 HPA 파드 수 변화(kubectl, Grafana)와 맞춰 보기용,
+// ms는 samples.csv의 sent_at_ms로 표본을 단계별로 다시 나눠 보기용 (시작 포함, 끝 제외)
+// over_limit: update p95가 기준(200ms)을 넘었거나, 보냈는데 하나도 받지 못한 단계 (측정을 껐으면 빈칸)
+export function stagesCsv(record: RunRecord): string {
+  const latencies = stageLatencies(record)
+  const latencyHeader = PROBE_PATHS.flatMap((probePath) =>
+    ['sent', 'received', 'missing', 'p50_ms', 'p95_ms', 'p99_ms', 'max_ms'].map((name) => `${probePath}_${name}`),
+  )
+  return toCsv(
+    [
+      'stage',
+      'users',
+      'docs',
+      'load_bots',
+      'hold_s',
+      'started_at',
+      'ended_at',
+      'started_at_ms',
+      'ended_at_ms',
+      'duration_s',
+      'actions',
+      'actions_per_s',
+      'disconnects',
+      ...latencyHeader,
+      'over_limit',
+    ],
+    record.stages.map((stage, index) => {
+      const seconds = stageSeconds(stage)
+      const latencyCells = PROBE_PATHS.flatMap((probePath): Cell[] => {
+        const latency = latencies[index][probePath]
+        if (!latency) {
+          return [null, null, null, null, null, null, null]
+        }
+        const { summary } = latency
+        return [
+          latency.sent,
+          latency.received,
+          latency.missing,
+          ms(summary.p50),
+          ms(summary.p95),
+          ms(summary.p99),
+          ms(summary.max),
+        ]
+      })
+      const update = latencies[index].update
+      return [
+        stage.plan.index,
+        stage.plan.users,
+        stage.plan.docs,
+        stage.plan.loadBots,
+        stage.plan.holdSec,
+        new Date(stage.window.startedAt).toISOString(),
+        new Date(stage.window.endedAt).toISOString(),
+        ms(stage.window.startedAt),
+        ms(stage.window.endedAt),
+        ms(seconds),
+        stage.actions,
+        Math.round((stage.actions / seconds) * 100) / 100,
+        stage.disconnects,
+        ...latencyCells,
+        update ? isOverLimit(update) : null,
+      ]
+    }),
+  )
+}
+
 // summary.csv: 헤더 한 줄 + 이 실행의 값 한 줄
 // 문서가 여러 개면 합칠 수 있는 값은 합치고(편집 수, 지연 표본), 시간은 가장 늦은 문서 값, PASS는 모든 문서가 PASS일 때만
 export function summaryCsv(record: RunRecord): string {
@@ -313,10 +404,41 @@ export function summaryCsv(record: RunRecord): string {
   )
   // 문서 열 (--docs)
   columns.push(['docs', docs.length], ['docs_passed', docs.filter((doc) => doc.passed).length])
+  // 단계 열 (--stages), 단계 없는 실행은 빈칸
+  columns.push(...stageColumns(record))
   return toCsv(
     columns.map(([header]) => header),
     [columns.map(([, value]) => value)],
   )
+}
+
+// 단계 열: 단계 수, 늘린 것, update p95가 기준을 넘은 첫 단계(번호·접속자 수), 단계 중 가장 많은 초당 편집 수
+// 넘은 단계가 없거나 측정을 껐으면 첫 단계 칸은 빈칸
+function stageColumns(record: RunRecord): [string, Cell][] {
+  const { stages } = record
+  if (stages.length === 0) {
+    return [
+      ['stages', null],
+      ['stage_by', null],
+      ['first_over_limit_stage', null],
+      ['first_over_limit_users', null],
+      ['max_actions_per_s', null],
+    ]
+  }
+  const updates = stageLatencies(record).flatMap((latency) => (latency.update ? [latency.update] : []))
+  // 측정을 껐으면 판정하지 않음
+  const over = updates.length === stages.length ? firstStageOverLimit(updates) : null
+  const stageBy = record.options.stageBy
+  return [
+    ['stages', stages.length],
+    ['stage_by', typeof stageBy === 'string' ? stageBy : null],
+    ['first_over_limit_stage', over === null ? null : stages[over].plan.index],
+    ['first_over_limit_users', over === null ? null : stages[over].plan.users],
+    [
+      'max_actions_per_s',
+      Math.round(Math.max(...stages.map((stage) => stage.actions / stageSeconds(stage))) * 100) / 100,
+    ],
+  ]
 }
 
 // 부하 프로세스 합계 열, 부하 봇이 없으면 개수는 0, 바쁜 시간은 빈칸
@@ -395,6 +517,9 @@ export function saveRun(record: RunRecord, root: string = DEFAULT_RESULTS_ROOT):
     writeFileSync(path.join(dir, 'restore.csv'), restoreCsv(record.docs))
   }
   writeFileSync(path.join(dir, 'docs.csv'), docsCsv(record.docs))
+  if (record.stages.length > 0) {
+    writeFileSync(path.join(dir, 'stages.csv'), stagesCsv(record))
+  }
   writeFileSync(path.join(dir, 'summary.csv'), summaryCsv(record))
   return dir
 }

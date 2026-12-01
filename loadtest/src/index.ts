@@ -476,6 +476,8 @@ async function main(): Promise<boolean> {
       eventLoop,
       scenario: options.scenario,
       docs,
+      // 단계 없는 실행도 한 단계로 돌렸지만, 파일(stages.csv)과 summary.csv 단계 열은 --stages일 때만
+      stages: options.stages !== null ? stageRecords : [],
     })
     console.log(`결과 저장 · ${path.relative(process.cwd(), dir)}`)
     return passed
