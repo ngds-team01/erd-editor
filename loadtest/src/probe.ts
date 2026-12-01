@@ -61,6 +61,8 @@ export type ProbeLog = {
   markReceived: (seq: number, at: number) => void
   samples: () => ProbeSample[]
   sentCount: () => number
+  // 보낸 시각 전부 (순번 순서), 단계 부하(stages.ts)에서 단계마다 보낸 수·미도착 수를 셀 때 씀
+  sentTimes: () => number[]
   // 보냈지만 받지 못한 순번 수
   missingCount: () => number
 }
@@ -84,6 +86,7 @@ export function createProbeLog(path: ProbePath): ProbeLog {
     },
     samples: () => [...received.values()].sort((a, b) => a.seq - b.seq),
     sentCount: () => sent.size,
+    sentTimes: () => [...sent.entries()].sort((a, b) => a[0] - b[0]).map(([, at]) => at),
     missingCount: () => sent.size - received.size,
   }
 }

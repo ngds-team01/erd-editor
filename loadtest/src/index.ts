@@ -12,11 +12,22 @@ import { startLoadProcess } from './loadProcess'
 import type { LoadProcess, LoadStats } from './loadProcess'
 import { getColumns, getRelations, getTables } from './model'
 import * as Y from 'yjs'
+import { probeNow } from './probe'
 import type { ProbeLog } from './probe'
 import type { ReconnectSample } from './reconnectTime'
 import { captureState, compareStates } from './restore'
 import type { DocState } from './restore'
 import { saveRun } from './results'
+import {
+  DEFAULT_LOAD_PER_PROCESS,
+  firstStageOverLimit,
+  P95_LIMIT_MS,
+  parseStages,
+  planStages,
+  splitEvenly,
+  stageLatency,
+} from './stages'
+import type { StageLatency, StagePlan, StageRecord } from './stages'
 import type { DocRecord, RestoreRecord } from './results'
 import { assertSingleYjs } from './singleYjs'
 import { summarize } from './stats'
@@ -28,6 +39,9 @@ const RUN_NAME_PATTERN = /^[A-Za-z0-9_-]{1,40}$/
 // 실행 순서 (--scenario)
 const SCENARIOS = ['converge', 'restore'] as const
 type Scenario = (typeof SCENARIOS)[number]
+// 단계마다 늘리는 것 (--stage-by)
+const STAGE_BY = ['load-bots', 'docs'] as const
+type StageBy = (typeof STAGE_BY)[number]
 
 // 실행 인자를 읽어 검사, 예: npm run bot -- --bots 20 --duration 60
 // 모르는 인자(--bot 오타 등)나 잘못된 값이면 오류
@@ -40,16 +54,24 @@ function readOptions() {
       // --docs가 2 이상이면 이 이름 뒤에 -1, -2 … 를 붙인 문서들 (예: loadtest-123-1 … loadtest-123-20)
       doc: { type: 'string', default: `loadtest-${Date.now()}` },
       // 동시에 편집할 문서 수 (실험 3), 문서마다 봇 --bots개
-      docs: { type: 'string', default: '1' },
+      // 이 옵션과 --load-bots, --load-processes, --duration은 --stages를 쓰면 단계에서 정해지므로 기본값을 아래에서 채움
+      // (기본값을 여기 두면 직접 적었는지 알 수 없어 --stages와 함께 적은 것을 막을 수 없음)
+      docs: { type: 'string' },
       // 문서 하나에 붙는 정식 봇 수 (--docs 20 --bots 5 = 문서 20개 × 5명)
       bots: { type: 'string', default: '10' },
       // 부하 봇 수: 받은 편집을 반영하지 않는 가벼운 봇을 별도 부하 프로세스에서 돌림 (loadWorker.ts)
       // 이 프로세스(측정·수렴 확인)와 스레드가 달라, 부하가 커져도 받는 봇의 측정이 부풀려지지 않음
-      'load-bots': { type: 'string', default: '0' },
+      'load-bots': { type: 'string' },
       // 부하 봇을 나눠 돌릴 프로세스 수, 프로세스 하나에 40개 안팎이 적당 (README)
-      'load-processes': { type: 'string', default: '1' },
+      'load-processes': { type: 'string' },
       // 편집하는 시간(초)
-      duration: { type: 'string', default: '30' },
+      duration: { type: 'string' },
+      // 단계 부하 (#57): "접속자 수:유지 초"를 쉼표로, 예: --stages "50:60,100:60,200:60" (stages.ts)
+      stages: { type: 'string' },
+      // 단계마다 늘리는 것: load-bots = 문서 하나에 부하 봇을 더함 (실험 1), docs = 문서를 더함 (실험 3)
+      'stage-by': { type: 'string' },
+      // --stage-by load-bots에서 부하 프로세스 하나에 넣는 최대 부하 봇 수
+      'load-per-process': { type: 'string' },
       // 봇 1개의 초당 편집 수
       // 기본값은 제안서 실험 조건(초당 1회 편집)
       rate: { type: 'string', default: '1' },
@@ -96,27 +118,29 @@ function readOptions() {
     throw new Error('--receiver-url은 --probe와 함께 써야 합니다')
   }
 
-  const loadBots = nonNegativeInteger('load-bots', values['load-bots'])
-  const loadProcesses = positiveInteger('load-processes', values['load-processes'])
-  // 봇이 하나도 없는 부하 프로세스는 띄우지 않음
-  if (loadBots > 0 && loadProcesses > loadBots) {
-    throw new Error(`--load-processes(${loadProcesses})는 --load-bots(${loadBots})보다 클 수 없습니다`)
-  }
-
-  const docs = positiveInteger('docs', values.docs)
-  // 부하 프로세스는 아직 문서 하나만 받음 (loadWorker.ts), 여러 문서에서는 정식 봇만 씀
-  if (docs > 1 && loadBots > 0) {
-    throw new Error('--load-bots는 아직 --docs 1에서만 쓸 수 있습니다 (여러 문서에서는 --bots로 문서당 봇 수를 정함)')
-  }
+  const bots = positiveInteger('bots', values.bots)
+  // 문서 하나에 처음부터 붙는 접속자: 정식 봇 + 측정 봇(보내는 봇·받는 봇)
+  const usersPerDoc = bots + (values.probe ? 2 : 0)
+  // 단계 계획: --stages를 쓰면 단계마다, 아니면 지금까지처럼 한 단계 (index.ts는 둘 다 같은 순서로 실행)
+  const plans =
+    values.stages === undefined
+      ? singleStage(values, usersPerDoc)
+      : stagePlans(values.stages, values, scenario, usersPerDoc)
+  const last = plans[plans.length - 1]
 
   return {
     url: values.url,
     docId: values.doc,
-    docs,
-    bots: positiveInteger('bots', values.bots),
-    loadBots,
-    loadProcesses,
-    durationSec: positiveNumber('duration', values.duration),
+    // 아래 넷은 마지막 단계(단계 없는 실행이면 그 실행) 기준, settings.json·summary.csv에 남음
+    docs: last.docs,
+    bots,
+    loadBots: last.loadBots,
+    loadProcesses: plans.reduce((sum, plan) => sum + plan.newLoadProcesses.length, 0),
+    durationSec: plans.reduce((sum, plan) => sum + plan.holdSec, 0),
+    // --stages를 썼는지, 단계마다 무엇을 늘리는지 (단계 없는 실행이면 null)
+    stages: values.stages ?? null,
+    stageBy: values.stages === undefined ? null : (values['stage-by'] ?? 'load-bots'),
+    plans,
     rate: positiveNumber('rate', values.rate),
     seed: integer('seed', values.seed),
     rampMs: Math.max(0, Number(values.ramp) || 0),
@@ -128,6 +152,78 @@ function readOptions() {
     scenario,
     restoreWaitSec,
   }
+}
+
+// parseArgs가 읽은 값 (readOptions 안의 values)
+type RawOptions = {
+  docs?: string
+  'load-bots'?: string
+  'load-processes'?: string
+  duration?: string
+  stages?: string
+  'stage-by'?: string
+  'load-per-process'?: string
+}
+
+// 단계 없는 실행: --docs · --load-bots · --load-processes · --duration을 한 단계로 바꿈
+function singleStage(values: RawOptions, usersPerDoc: number): StagePlan[] {
+  for (const name of ['stage-by', 'load-per-process'] as const) {
+    if (values[name] !== undefined) {
+      throw new Error(`--${name} 옵션은 --stages와 함께 써야 합니다`)
+    }
+  }
+  const docs = positiveInteger('docs', values.docs ?? '1')
+  const loadBots = nonNegativeInteger('load-bots', values['load-bots'] ?? '0')
+  const loadProcesses = positiveInteger('load-processes', values['load-processes'] ?? '1')
+  // 봇이 하나도 없는 부하 프로세스는 띄우지 않음
+  if (loadBots > 0 && loadProcesses > loadBots) {
+    throw new Error(`--load-processes(${loadProcesses})는 --load-bots(${loadBots})보다 클 수 없습니다`)
+  }
+  // 부하 프로세스는 아직 문서 하나만 받음 (loadWorker.ts), 여러 문서에서는 정식 봇만 씀
+  if (docs > 1 && loadBots > 0) {
+    throw new Error('--load-bots는 아직 --docs 1에서만 쓸 수 있습니다 (여러 문서에서는 --bots로 문서당 봇 수를 정함)')
+  }
+  return [
+    {
+      index: 1,
+      users: docs * usersPerDoc + loadBots,
+      holdSec: positiveNumber('duration', values.duration ?? '30'),
+      docs,
+      loadBots,
+      newDocs: docs,
+      newLoadProcesses: splitEvenly(loadBots, loadProcesses),
+    },
+  ]
+}
+
+// 단계 부하: --stages를 읽어 단계마다 더할 봇을 정함 (stages.ts)
+function stagePlans(raw: string, values: RawOptions, scenario: Scenario, usersPerDoc: number): StagePlan[] {
+  // 단계에서 정해지는 값은 함께 적지 못하게 막음 (적어도 무시되면 헷갈림)
+  for (const name of ['docs', 'load-bots', 'load-processes', 'duration'] as const) {
+    if (values[name] !== undefined) {
+      throw new Error(`--${name} 옵션은 --stages와 함께 쓸 수 없습니다 (단계에서 정해짐)`)
+    }
+  }
+  // 전원 이탈 확인은 단계와 관계없으므로 단계 없는 실행으로만
+  if (scenario !== 'converge') {
+    throw new Error('--stages는 --scenario converge에서만 쓸 수 있습니다')
+  }
+  const stageBy = values['stage-by'] ?? 'load-bots'
+  if (!STAGE_BY.includes(stageBy as StageBy)) {
+    throw new Error(`--stage-by 값은 ${STAGE_BY.join(', ')} 중 하나여야 합니다: ${stageBy}`)
+  }
+  const stages = parseStages(raw)
+  if (stageBy === 'docs') {
+    if (values['load-per-process'] !== undefined) {
+      throw new Error('--load-per-process는 --stage-by load-bots에서만 씁니다')
+    }
+    return planStages(stages, { kind: 'multi-doc', usersPerDoc })
+  }
+  return planStages(stages, {
+    kind: 'single-doc',
+    fixedUsers: usersPerDoc,
+    loadPerProcess: positiveInteger('load-per-process', values['load-per-process'] ?? String(DEFAULT_LOAD_PER_PROCESS)),
+  })
 }
 
 // 인자 오류는 main() 밖에서 나므로 여기서 잡아, 긴 오류 위치 정보 없이 메시지만 출력하고 종료 코드 1
@@ -162,15 +258,7 @@ async function main(): Promise<boolean> {
   // settings.json·summary.csv에 남길 실행 시작 시각
   const runStartedAt = new Date()
 
-  const loadLabel =
-    options.loadBots > 0 ? ` + 부하 봇 ${options.loadBots}개(부하 프로세스 ${options.loadProcesses}개)` : ''
-  const docLabel =
-    docIds.length === 1
-      ? `문서 ${docIds[0]} · 봇 ${options.bots}개`
-      : `문서 ${docIds.length}개 (${docIds[0]} … ${docIds[docIds.length - 1]}) · 문서당 봇 ${options.bots}개`
-  console.log(
-    `${docLabel}${loadLabel} · ${options.durationSec}초 · 봇당 초당 ${options.rate}회 · seed ${options.seed}`,
-  )
+  printRunLabel(docIds)
   console.log(`서버 ${options.url}`)
 
   // WebsocketProvider는 Node에서 provider마다 process 'exit' 리스너를 1개씩 등록함
@@ -181,51 +269,94 @@ async function main(): Promise<boolean> {
   const groups: DocGroup[] = []
   // 부하 프로세스: 부하 봇을 나눠 맡겨 띄움, 각 프로세스 안에서 봇이 ramp 간격으로 접속
   // (부하 봇은 다른 사람의 편집을 반영하지 않아 수렴 확인에서 뺌)
-  let loads: LoadProcess[] = []
+  const loads: LoadProcess[] = []
+  // 단계마다 실제로 돌린 구간과 편집 수, 지연은 늦게 온 측정까지 받은 뒤(수렴 확인 뒤) 채움
+  const stageRuns: Omit<StageRecord, 'update' | 'awareness'>[] = []
+  // 첫 단계에서 편집을 시작할 때 만들어짐
+  let stopEventLoopMonitor: (() => EventLoopSummary) | null = null
+  let progress: ReturnType<typeof setInterval> | undefined
   try {
-    // 1. 문서 순서대로 봇을 ramp 간격으로 하나씩 접속시키고, 모두 첫 동기화가 끝날 때까지 대기
-    // 봇 번호는 앞 묶음의 다음 번호부터 이어 써서 문서끼리 시드·이름이 겹치지 않게 함
+    // 1~2. 단계마다: 새 봇 접속 → 동기화 대기 → 새 봇도 편집 시작 → 유지 (단계 없는 실행은 한 단계)
+    // 이미 편집 중인 봇은 다음 단계 봇이 접속하는 동안에도 계속 편집함
+    // 봇 번호는 앞 묶음(또는 앞 부하 프로세스)의 다음 번호부터 이어 써서 시드·이름이 겹치지 않게 함
     let nextIndex = 0
-    for (const docId of docIds) {
-      const group = await createDocGroup({
-        url: options.url,
-        receiverUrl: options.receiverUrl,
-        docId,
-        firstIndex: nextIndex,
-        bots: options.bots,
-        seed: options.seed,
-        rate: options.rate,
-        rampMs: options.rampMs,
-        probe: options.probe,
-        probeIntervalMs: options.probeIntervalMs,
+    let currentStage = 1
+    for (const plan of options.plans) {
+      currentStage = plan.index
+      if (options.stages !== null) {
+        console.log(
+          `단계 ${plan.index}/${options.plans.length} · 접속자 ${plan.users}명으로 늘리는 중 (${describeAdded(plan)})`,
+        )
+      }
+
+      // 1. 이 단계에 더할 문서의 봇을 ramp 간격으로 하나씩 접속시키고 부하 프로세스를 띄운 뒤, 모두 첫 동기화까지 대기
+      const newGroups: DocGroup[] = []
+      for (let count = 0; count < plan.newDocs; count += 1) {
+        const group = await createDocGroup({
+          url: options.url,
+          receiverUrl: options.receiverUrl,
+          docId: docIds[groups.length],
+          firstIndex: nextIndex,
+          bots: options.bots,
+          seed: options.seed,
+          rate: options.rate,
+          rampMs: options.rampMs,
+          probe: options.probe,
+          probeIntervalMs: options.probeIntervalMs,
+        })
+        groups.push(group)
+        newGroups.push(group)
+        nextIndex = group.nextIndex
+      }
+      if (plan.index === 1) {
+        printProbeTargets(groups)
+      }
+      const newLoads = startLoadProcesses(nextIndex, plan.newLoadProcesses)
+      nextIndex += plan.newLoadProcesses.reduce((sum, count) => sum + count, 0)
+      loads.push(...newLoads)
+      await Promise.all([
+        ...newGroups.map((group) => group.waitSynced(SYNC_TIMEOUT_MS)),
+        ...newLoads.map((load) => load.ready),
+      ])
+
+      // 2. 새 봇도 편집 시작 (지연 측정을 켰으면 측정용 변경도 함께 보냄)
+      // 측정 표본이 모이는 편집 구간 동안 봇 프로세스가 얼마나 바빴는지 함께 기록 (첫 단계부터 마지막 단계까지)
+      if (stopEventLoopMonitor === null) {
+        const everyBot = groups.reduce((sum, group) => sum + group.everyBot.length, 0)
+        const loadLabel = plan.loadBots > 0 ? ` + 부하 봇 ${plan.loadBots}개(부하 프로세스 ${loads.length}개)` : ''
+        console.log(`봇 ${everyBot}개${loadLabel} 동기화 완료, 편집 시작`)
+        stopEventLoopMonitor = startEventLoopMonitor()
+        const editStartedAt = Date.now()
+        progress = setInterval(() => {
+          const elapsed = Math.round((Date.now() - editStartedAt) / 1000)
+          const stage = options.stages !== null ? `단계 ${currentStage} · ` : ''
+          console.log(`  ${stage}${elapsed}초 · 편집 ${totalActions(groups.flatMap((group) => group.bots))}회`)
+        }, PROGRESS_INTERVAL_MS)
+      }
+      newGroups.forEach((group) => group.start())
+      newLoads.forEach((load) => load.start())
+
+      // 구간: 새 봇이 모두 편집을 시작한 때부터 유지 시간 끝까지, 지연 표본의 보낸 시각과 같은 시계(probeNow)
+      // 편집 수는 구간 앞뒤의 누적 합계 차이 (부하 프로세스는 편집을 멈추지 않고 합계만 받음)
+      const before = await countEdits(groups, loads)
+      const startedAt = probeNow()
+      if (options.stages !== null) {
+        console.log(`단계 ${plan.index} 시작 · ${plan.holdSec}초 유지`)
+      }
+      await sleep(plan.holdSec * 1000)
+      const endedAt = probeNow()
+      const after = await countEdits(groups, loads)
+      stageRuns.push({
+        plan,
+        window: { startedAt, endedAt },
+        actions: after.actions - before.actions,
+        disconnects: after.disconnects - before.disconnects,
       })
-      groups.push(group)
-      nextIndex = group.nextIndex
     }
-    printProbeTargets(groups)
-    loads = startLoadProcesses(nextIndex)
+    clearInterval(progress)
     // 모든 문서의 편집하는 봇 / 편집하는 봇 + 측정 봇
     const bots = groups.flatMap((group) => group.bots)
     const everyBot = groups.flatMap((group) => group.everyBot)
-
-    await Promise.all([
-      ...groups.map((group) => group.waitSynced(SYNC_TIMEOUT_MS)),
-      ...loads.map((load) => load.ready),
-    ])
-    console.log(`봇 ${everyBot.length}개${loadLabel} 동기화 완료, 편집 시작`)
-
-    // 2. 정해진 시간 동안 편집 (지연 측정을 켰으면 측정용 변경도 함께 보냄)
-    // 측정 표본이 모이는 편집 구간 동안 봇 프로세스가 얼마나 바빴는지 함께 기록
-    const stopEventLoopMonitor = startEventLoopMonitor()
-    groups.forEach((group) => group.start())
-    loads.forEach((load) => load.start())
-    const startedAt = Date.now()
-    const progress = setInterval(() => {
-      const elapsed = Math.round((Date.now() - startedAt) / 1000)
-      console.log(`  ${elapsed}초 · 편집 ${totalActions(bots)}회`)
-    }, PROGRESS_INTERVAL_MS)
-    await sleep(options.durationSec * 1000)
-    clearInterval(progress)
 
     // 3. 편집 멈춤 (진행 중인 드래그는 끝까지), 부하 프로세스는 멈춘 뒤 통계를 보내고 스스로 끝남
     const [, loadStats] = await Promise.all([
@@ -233,6 +364,10 @@ async function main(): Promise<boolean> {
       Promise.all(loads.map((load) => load.stop())),
     ])
     // 수렴 확인은 해시 계산으로 일부러 바쁜 구간이라 빼고, 편집 구간만 요약
+    // 단계가 하나 이상이라 위에서 반드시 만들어졌지만, 타입상 null일 수 있어 확인
+    if (stopEventLoopMonitor === null) {
+      throw new Error('편집 구간이 없습니다')
+    }
     const eventLoop = stopEventLoopMonitor()
     printSummary(bots)
     printEventLoop(eventLoop)
@@ -252,6 +387,15 @@ async function main(): Promise<boolean> {
     if (probes.length > 0) {
       printLatency(probes.map((probe) => probe.updateLog))
       printLatency(probes.map((probe) => probe.awarenessLog))
+    }
+    // 단계마다 보낸 시각으로 표본을 나눠 지연을 구함 (단계 없는 실행도 한 단계로 구해 둠, 출력은 단계 부하만)
+    const stageRecords: StageRecord[] = stageRuns.map((run) => ({
+      ...run,
+      update: probes.length > 0 ? stageLatency(probes.map((probe) => probe.updateLog), run.window) : null,
+      awareness: probes.length > 0 ? stageLatency(probes.map((probe) => probe.awarenessLog), run.window) : null,
+    }))
+    if (options.stages !== null) {
+      printStages(stageRecords)
     }
     // 재접속 기록도 수렴을 기다리는 동안 다시 붙은 봇까지 모은 뒤 출력
     printReconnects(
@@ -332,10 +476,14 @@ async function main(): Promise<boolean> {
       eventLoop,
       scenario: options.scenario,
       docs,
+      // 단계 없는 실행도 한 단계로 돌렸지만, 파일(stages.csv)과 summary.csv 단계 열은 --stages일 때만
+      stages: options.stages !== null ? stageRecords : [],
     })
     console.log(`결과 저장 · ${path.relative(process.cwd(), dir)}`)
     return passed
   } finally {
+    // 중간에 오류가 나도 진행 출력이 남지 않게
+    clearInterval(progress)
     // 측정을 멈추고 관찰자까지 접속을 끊음 (restore에서 이미 내보낸 봇은 그대로 둠)
     groups.forEach((group) => group.destroy())
     // 정상 흐름이면 이미 끝났으므로 아무 일도 없음, 오류로 중간에 끝날 때 남은 부하 프로세스를 정리
@@ -369,33 +517,125 @@ function docIdsFor(base: string, count: number): string[] {
   return Array.from({ length: count }, (_, index) => `${base}-${index + 1}`)
 }
 
-// 부하 봇을 프로세스 수만큼 고르게 나눠 띄움 (예: 93개 · 3개 → 31개씩)
-// 봇 번호는 startIndex(묶음의 관찰자 다음)부터 이어서 써서 정식 봇·측정 봇과 시드·이름이 겹치지 않게 함
-function startLoadProcesses(startIndex: number): LoadProcess[] {
-  const loads: LoadProcess[] = []
-  if (options.loadBots === 0) {
-    return loads
-  }
+// 부하 프로세스를 sizes대로 띄움 (예: [31, 31, 31] → 봇 31개씩 프로세스 3개), 나누는 방법은 stages.ts
+// 봇 번호는 startIndex(앞 묶음의 관찰자 또는 앞 부하 프로세스 다음)부터 이어서 써서 정식 봇·측정 봇과 시드·이름이 겹치지 않게 함
+function startLoadProcesses(startIndex: number, sizes: readonly number[]): LoadProcess[] {
   let firstIndex = startIndex
-  for (let slot = 0; slot < options.loadProcesses; slot += 1) {
-    // 나머지는 앞 프로세스부터 하나씩 더 맡김 (예: 10개 · 3개 → 4, 3, 3)
-    const count =
-      Math.floor(options.loadBots / options.loadProcesses) + (slot < options.loadBots % options.loadProcesses ? 1 : 0)
-    loads.push(
-      startLoadProcess({
-        url: options.url,
-        docId: options.docId,
-        seed: options.seed,
-        rate: options.rate,
-        firstIndex,
-        count,
-        rampMs: options.rampMs,
-        syncTimeoutMs: SYNC_TIMEOUT_MS,
-      }),
-    )
+  return sizes.map((count) => {
+    const load = startLoadProcess({
+      url: options.url,
+      docId: options.docId,
+      seed: options.seed,
+      rate: options.rate,
+      firstIndex,
+      count,
+      rampMs: options.rampMs,
+      syncTimeoutMs: SYNC_TIMEOUT_MS,
+    })
     firstIndex += count
+    return load
+  })
+}
+
+// 지금까지의 편집 수·끊김 수 (정식 봇 + 부하 봇, 측정 봇 제외), 단계 구간 앞뒤에서 불러 차이를 구함
+async function countEdits(
+  groups: readonly DocGroup[],
+  loads: readonly LoadProcess[],
+): Promise<{ actions: number; disconnects: number }> {
+  const bots = groups.flatMap((group) => group.bots)
+  const loadCounts = await Promise.all(loads.map((load) => load.counts()))
+  const loadActions = loadCounts.reduce(
+    (sum, counts) => sum + Object.values(counts.actions).reduce((acc, count) => acc + count, 0),
+    0,
+  )
+  return {
+    actions: totalActions(bots) + loadActions,
+    disconnects:
+      bots.reduce((sum, bot) => sum + bot.stats.disconnects, 0) +
+      loadCounts.reduce((sum, counts) => sum + counts.disconnects, 0),
   }
-  return loads
+}
+
+// 실행 첫 줄: 단계 없는 실행은 지금까지와 같은 한 줄, 단계 부하는 단계 목록과 늘리는 것
+function printRunLabel(docIds: readonly string[]): void {
+  const common = `봇당 초당 ${options.rate}회 · seed ${options.seed}`
+  if (options.stages === null) {
+    const loadLabel =
+      options.loadBots > 0 ? ` + 부하 봇 ${options.loadBots}개(부하 프로세스 ${options.loadProcesses}개)` : ''
+    const docLabel =
+      docIds.length === 1
+        ? `문서 ${docIds[0]} · 봇 ${options.bots}개`
+        : `문서 ${docIds.length}개 (${docIds[0]} … ${docIds[docIds.length - 1]}) · 문서당 봇 ${options.bots}개`
+    console.log(`${docLabel}${loadLabel} · ${options.durationSec}초 · ${common}`)
+    return
+  }
+  const users = options.plans.map((plan) => plan.users).join(' → ')
+  const holds = options.plans.map((plan) => plan.holdSec)
+  const holdLabel = holds.every((hold) => hold === holds[0]) ? `단계마다 ${holds[0]}초` : `${holds.join('/')}초`
+  console.log(`단계 부하 · 접속자 ${users}명 · ${holdLabel} · ${common}`)
+  const probeLabel = options.probe ? ' + 측정 봇 2개' : ''
+  if (options.stageBy === 'docs') {
+    console.log(
+      `  늘리는 것: 문서 (문서당 봇 ${options.bots}개${probeLabel}, 최대 ${docIds.length}개 ${docIds[0]} … ${docIds[docIds.length - 1]})`,
+    )
+  } else {
+    console.log(`  늘리는 것: 부하 봇 (문서 ${docIds[0]}, 봇 ${options.bots}개${probeLabel}는 처음부터)`)
+  }
+}
+
+// 단계에서 새로 붙이는 것, 예: '부하 봇 +40개 · 부하 프로세스 +2개', '문서 +10개'
+function describeAdded(plan: StagePlan): string {
+  const parts: string[] = []
+  if (plan.newDocs > 0) {
+    parts.push(`문서 +${plan.newDocs}개`)
+  }
+  const loadBots = plan.newLoadProcesses.reduce((sum, count) => sum + count, 0)
+  if (loadBots > 0) {
+    parts.push(`부하 봇 +${loadBots}개 · 부하 프로세스 +${plan.newLoadProcesses.length}개`)
+  }
+  return parts.join(' · ')
+}
+
+// 단계마다 한 줄: 접속자, 실제 유지 시간, 편집 수, 끊김, 지연 / 마지막에 지연 기준을 넘은 첫 단계
+function printStages(stages: readonly StageRecord[]): void {
+  console.log(`단계별 결과 (지연 기준: update p95 ≤ ${P95_LIMIT_MS}ms)`)
+  for (const stage of stages) {
+    const seconds = (stage.window.endedAt - stage.window.startedAt) / 1000
+    const docs = options.stageBy === 'docs' ? ` · 문서 ${stage.plan.docs}개` : ''
+    const latency =
+      stage.update && stage.awareness
+        ? ` · update ${describeStageLatency(stage.update)} · awareness p95 ${formatMs(stage.awareness.summary.p95)}`
+        : ''
+    console.log(
+      `  단계 ${stage.plan.index} · 접속자 ${stage.plan.users}명${docs} · ${seconds.toFixed(0)}초 · ` +
+        `편집 ${stage.actions}회 (초당 ${(stage.actions / seconds).toFixed(1)}) · 끊김 ${stage.disconnects}회${latency}`,
+    )
+  }
+  const updates = stages.flatMap((stage) => (stage.update ? [stage.update] : []))
+  // 측정을 껐으면 판정하지 않음
+  if (updates.length !== stages.length) {
+    return
+  }
+  const over = firstStageOverLimit(updates)
+  console.log(
+    over === null
+      ? `모든 단계 update p95 ≤ ${P95_LIMIT_MS}ms`
+      : `update p95가 ${P95_LIMIT_MS}ms를 넘은 첫 단계: 단계 ${stages[over].plan.index} (접속자 ${stages[over].plan.users}명)`,
+  )
+}
+
+// 단계 하나의 update 지연, 받은 표본이 없으면 보낸 수만
+function describeStageLatency(latency: StageLatency): string {
+  if (latency.summary.count === 0) {
+    return `받은 측정 없음 (보냄 ${latency.sent}개)`
+  }
+  const { p50, p95, p99 } = latency.summary
+  return `p50 ${formatMs(p50)} · p95 ${formatMs(p95)} · p99 ${formatMs(p99)} · 미도착 ${latency.missing}개`
+}
+
+// 지연 값 표시, 표본이 없어 NaN이면 '-'
+function formatMs(value: number): string {
+  return Number.isNaN(value) ? '-' : `${value.toFixed(1)}ms`
 }
 
 // 부하 프로세스별 합계와 바쁜 시간, 프로세스마다 스레드가 따로라 바쁜 시간도 따로 봄
