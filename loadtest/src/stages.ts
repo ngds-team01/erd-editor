@@ -128,13 +128,20 @@ export function planStages(stages: readonly Stage[], layout: StageLayout): Stage
   return plans
 }
 
-// 부하 봇 count개를 프로세스당 perProcess개 이하로 고르게 나눔, 나머지는 앞 프로세스부터 하나씩 더 맡김
-// (index.ts의 startLoadProcesses와 같은 방식, 예: 70개 · 30개 이하 → 프로세스 3개 [24, 23, 23])
+// 부하 봇 count개를 프로세스당 perProcess개 이하로 고르게 나눔 (예: 70개 · 30개 이하 → 프로세스 3개 [24, 23, 23])
 export function splitIntoProcesses(count: number, perProcess: number): number[] {
   if (count <= 0) {
     return []
   }
-  const processes = Math.ceil(count / perProcess)
+  return splitEvenly(count, Math.ceil(count / perProcess))
+}
+
+// count개를 processes개로 고르게 나눔, 나머지는 앞에서부터 하나씩 더 맡김 (예: 10개 · 3개 → [4, 3, 3])
+// 단계 없는 실행의 --load-bots · --load-processes도 이 방식으로 나눔
+export function splitEvenly(count: number, processes: number): number[] {
+  if (count <= 0) {
+    return []
+  }
   return Array.from(
     { length: processes },
     (_, slot) => Math.floor(count / processes) + (slot < count % processes ? 1 : 0),
@@ -145,6 +152,18 @@ export function splitIntoProcesses(count: number, perProcess: number): number[] 
 export type StageWindow = {
   startedAt: number
   endedAt: number
+}
+
+// 단계 하나를 실제로 돌린 결과 (index.ts가 채움)
+export type StageRecord = {
+  plan: StagePlan
+  window: StageWindow
+  // 구간 동안의 편집 수 (정식 봇 + 부하 봇, 측정 봇 제외)와 끊김 수
+  actions: number
+  disconnects: number
+  // 경로별 지연, --probe를 껐으면 null
+  update: StageLatency | null
+  awareness: StageLatency | null
 }
 
 // 단계 하나의 지연 (경로 하나)

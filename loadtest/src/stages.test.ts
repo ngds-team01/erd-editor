@@ -4,7 +4,7 @@ import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import { createProbeLog } from './probe'
 import type { ProbeLog } from './probe'
-import { firstStageOverLimit, parseStages, planStages, splitIntoProcesses, stageLatency } from './stages'
+import { firstStageOverLimit, parseStages, planStages, splitEvenly, splitIntoProcesses, stageLatency } from './stages'
 import type { StageLatency } from './stages'
 import { summarize } from './stats'
 
@@ -59,6 +59,14 @@ describe('splitIntoProcesses', () => {
 
   it('0개면 프로세스를 띄우지 않음', () => {
     assert.deepEqual(splitIntoProcesses(0, 30), [])
+  })
+})
+
+describe('splitEvenly', () => {
+  it('정해진 프로세스 수로 고르게 나눔 (--load-bots · --load-processes)', () => {
+    assert.deepEqual(splitEvenly(10, 3), [4, 3, 3])
+    assert.deepEqual(splitEvenly(93, 3), [31, 31, 31])
+    assert.deepEqual(splitEvenly(0, 2), [])
   })
 })
 
