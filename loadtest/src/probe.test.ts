@@ -159,6 +159,15 @@ describe('percentile', () => {
     assert.ok(Number.isNaN(percentile([], 0.5)))
   })
 
+  it('total이 더 크면 모자란 만큼을 맨 뒤의 무한히 큰 값으로 봄', () => {
+    // 1~10 + 무한 2개 = 12개: 0.5 자리 5.5 → 6과 7 사이 6.5, 0.95 자리 10.45 → 뒤 칸이 무한
+    assert.equal(percentile([1, 2, 3, 4, 5, 6, 7, 8, 9, 10], 0.5, 12), 6.5)
+    assert.equal(percentile([1, 2, 3, 4, 5, 6, 7, 8, 9, 10], 0.95, 12), Number.POSITIVE_INFINITY)
+    // 자리가 딱 맞아떨어져도(앞뒤 칸이 같은 무한) NaN이 아니라 무한
+    assert.equal(percentile([1], 0.5, 3), Number.POSITIVE_INFINITY)
+    assert.equal(percentile([], 0.95, 5), Number.POSITIVE_INFINITY)
+  })
+
   it('summarize는 정렬하지 않은 값도 받음', () => {
     const summary = summarize([30, 10, 20])
     assert.deepEqual([summary.count, summary.p50, summary.max], [3, 20, 30])
