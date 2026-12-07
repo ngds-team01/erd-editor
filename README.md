@@ -35,6 +35,13 @@ curl -LO "https://dl.k8s.io/release/$(curl -Ls https://dl.k8s.io/release/stable.
 sudo install kubectl /usr/local/bin/kubectl && rm kubectl
 ```
 
+**macOS**
+- Docker Desktop 설치 후 실행, make가 없으면 `xcode-select --install`
+  ```bash
+  brew install kind kubectl
+  ```
+- 접속: 브라우저에서 `localhost:8088`
+
 **WSL2 (Windows)**
 - Docker Desktop 설치 → Settings → Resources → WSL integration에서 Ubuntu 켜기
 - cgroup v2 설정: `C:\Users\사용자이름\.wslconfig`에 아래 두 줄 추가 → PowerShell에서 `wsl --shutdown` → Docker Desktop 다시 실행
@@ -61,7 +68,7 @@ make server  # 서버 이미지 빌드 → 클러스터에 넣기
 make client  # 클라이언트 이미지 빌드 → 클러스터에 넣기
 make worker  # 워커 이미지 빌드 → 클러스터에 넣기
 make deploy  # Redis, MinIO, 편집 서버, 클라이언트, 스냅샷 워커, HAProxy, Prometheus, Grafana 배포
-make status  # 상태 확인 (파드가 모두 Running·Completed면 완료)
+make status  # 상태 확인 (파드가 모두 Running·Completed면 완료, 처음엔 1~2분 걸림)
 curl -i localhost:8088/readyz   # 첫 줄이 200 OK면 접속 성공
 make grafana # 대시보드 → http://localhost:3000/d/erd-editor (Ctrl+C로 종료)
 make reset   # 배포 삭제 + 데이터 초기화
