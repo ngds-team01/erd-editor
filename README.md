@@ -24,7 +24,9 @@ CRDT 기반 고가용성 실시간 협업 ERD 편집기 (차세대분산시스�
 
 ### 로컬 클러스터 (kind)
 
-**1. 설치** (Docker, kind v0.33.0, kubectl, make)
+**1. 설치** (Docker, kind v0.33.0, kubectl, make, 부하 테스트에는 Node 20.19 이상)
+
+**Linux · WSL2 · VM (Ubuntu)**
 ```bash
 sudo apt-get update && sudo apt-get install -y curl git make
 # kind 설치
@@ -34,6 +36,13 @@ sudo install kind /usr/local/bin/kind && rm kind
 curl -LO "https://dl.k8s.io/release/$(curl -Ls https://dl.k8s.io/release/stable.txt)/bin/linux/amd64/kubectl"
 sudo install kubectl /usr/local/bin/kubectl && rm kubectl
 ```
+
+**macOS**
+- Docker Desktop 설치 후 실행, make가 없으면 `xcode-select --install`
+  ```bash
+  brew install kind kubectl
+  ```
+- 접속: 브라우저에서 `localhost:8088`
 
 **WSL2 (Windows)**
 - Docker Desktop 설치 → Settings → Resources → WSL integration에서 Ubuntu 켜기
@@ -61,7 +70,8 @@ make server  # 서버 이미지 빌드 → 클러스터에 넣기
 make client  # 클라이언트 이미지 빌드 → 클러스터에 넣기
 make worker  # 워커 이미지 빌드 → 클러스터에 넣기
 make deploy  # Redis, MinIO, 편집 서버, 클라이언트, 스냅샷 워커, HAProxy, Prometheus, Grafana 배포
-make status  # 상태 확인 (파드가 모두 Running·Completed면 완료)
+make status  # 상태 확인 (파드가 모두 Running·Completed면 완료, 처음엔 1~2분 걸림)
+             # minio-create-bucket이 MinIO가 뜨기 전에 실행되어 한 번 재시작(RESTARTS 1)하는 것은 정상
 curl -i localhost:8088/readyz   # 첫 줄이 200 OK면 접속 성공
 make grafana # 대시보드 → http://localhost:3000/d/erd-editor (Ctrl+C로 종료)
 make reset   # 배포 삭제 + 데이터 초기화
