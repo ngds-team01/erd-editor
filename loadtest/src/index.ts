@@ -625,12 +625,14 @@ function printStages(stages: readonly StageRecord[]): void {
 }
 
 // 단계 하나의 update 지연, 받은 표본이 없으면 보낸 수만
+// 백분위는 받은 표본으로 낸 값, 미도착이 p95 자리까지 차서 판정이 초과가 되면 그 이유를 덧붙임
 function describeStageLatency(latency: StageLatency): string {
   if (latency.summary.count === 0) {
     return `받은 측정 없음 (보냄 ${latency.sent}개)`
   }
   const { p50, p95, p99 } = latency.summary
-  return `p50 ${formatMs(p50)} · p95 ${formatMs(p95)} · p99 ${formatMs(p99)} · 미도착 ${latency.missing}개`
+  const overByMissing = latency.p95WithMissing === Number.POSITIVE_INFINITY ? ' (미도착 포함 p95 기준 초과)' : ''
+  return `p50 ${formatMs(p50)} · p95 ${formatMs(p95)} · p99 ${formatMs(p99)} · 미도착 ${latency.missing}개${overByMissing}`
 }
 
 // 지연 값 표시, 표본이 없어 NaN이면 '-'

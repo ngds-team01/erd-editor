@@ -270,7 +270,8 @@ function stageSeconds(stage: StageRecord): number {
 // stages.csv: 단계마다 한 줄 (--stages)
 // 시작·끝 시각은 ISO(UTC)와 epoch ms 둘 다: ISO는 HPA 파드 수 변화(kubectl, Grafana)와 맞춰 보기용,
 // ms는 samples.csv의 sent_at_ms로 표본을 단계별로 다시 나눠 보기용 (시작 포함, 끝 제외)
-// over_limit: update p95가 기준(200ms)을 넘었거나, 보냈는데 하나도 받지 못한 단계 (측정을 껐으면 빈칸)
+// over_limit: 미도착을 무한히 늦은 것으로 치고 보낸 개수 전체로 구한 update p95가 기준(200ms)을 넘은 단계 (측정을 껐으면 빈칸)
+//   p95_ms 열은 받은 표본만으로 낸 값이라, 미도착이 많으면 p95_ms가 기준 안이어도 true일 수 있음
 export function stagesCsv(record: RunRecord): string {
   const latencies = stageLatencies(record)
   const latencyHeader = PROBE_PATHS.flatMap((probePath) =>
