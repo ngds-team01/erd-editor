@@ -4,7 +4,7 @@
 //
 //   --stages "10:180,50:180,100:180"  = 10명으로 180초 → 50명으로 180초 → 100명으로 180초
 import type { ProbeLog, ProbeSample } from './probe'
-import { summarize } from './stats'
+import { percentile, summarize } from './stats'
 import type { LatencySummary } from './stats'
 
 // 부하 프로세스 하나에 넣는 부하 봇 수 기본값 (README "봇 수 정하기": 30개 안팎)
@@ -174,6 +174,21 @@ export type StageLatency = {
   missing: number
   // 받은 표본의 백분위, 받은 것이 없으면 count 0에 나머지 NaN
   summary: LatencySummary
+  // 판정용 p95: 못 받은 것을 끝내 오지 않은 것(무한히 늦음)으로 치고 보낸 개수 전체로 구함
+  // 미도착이 p95 자리에 걸리면 Infinity, 보낸 것이 없으면 NaN
+  p95WithMissing: number
+}
+
+// 받은 지연 값들과 보낸 개수로 단계 지연을 만듦
+export function summarizeStage(latencies: readonly number[], sent: number): StageLatency {
+  const sorted = [...latencies].sort((a, b) => a - b)
+  return {
+    sent,
+    received: sorted.length,
+    missing: sent - sorted.length,
+    summary: summarize(sorted),
+    p95WithMissing: percentile(sorted, 0.95, sent),
+  }
 }
 
 // 보낸 시각이 구간 안(시작 포함, 끝 제외)인 측정만 이 단계로 셈
@@ -193,13 +208,14 @@ export function stageLatency(
       .filter((sample) => inWindow(sample.sentAt))
       .map(latencyOf),
   )
-  return { sent, received: latencies.length, missing: sent - latencies.length, summary: summarize(latencies) }
+  return summarizeStage(latencies, sent)
 }
 
-// 단계 하나가 지연 기준을 넘었는지
-// 보낸 것이 있는데 하나도 받지 못한 단계도 넘은 것으로 봄 (p95를 구할 수 없을 만큼 밀린 상태)
+// 단계 하나가 지연 기준을 넘었는지, 미도착을 포함한 p95로 판정
+// 받은 표본만으로 보면 대부분 못 받은 단계도 도착한 몇 개 덕에 기준 안으로 나올 수 있음
+// 보낸 것이 없으면 NaN이라 넘지 않은 것으로 나옴 (판단하지 않음)
 export function isOverLimit(stage: StageLatency, limitMs: number = P95_LIMIT_MS): boolean {
-  return stage.summary.count === 0 ? stage.sent > 0 : stage.summary.p95 > limitMs
+  return stage.p95WithMissing > limitMs
 }
 
 // 지연 기준을 넘은 첫 단계의 번호(0부터), 모두 기준 안이면 null

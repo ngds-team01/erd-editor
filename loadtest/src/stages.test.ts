@@ -4,9 +4,17 @@ import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import { createProbeLog } from './probe'
 import type { ProbeLog } from './probe'
-import { firstStageOverLimit, parseStages, planStages, splitEvenly, splitIntoProcesses, stageLatency } from './stages'
+import {
+  firstStageOverLimit,
+  isOverLimit,
+  parseStages,
+  planStages,
+  splitEvenly,
+  splitIntoProcesses,
+  stageLatency,
+  summarizeStage,
+} from './stages'
 import type { StageLatency } from './stages'
-import { summarize } from './stats'
 
 // [보낸 시각, 받은 시각 또는 null(못 받음)] 목록으로 기록을 만듦
 function logOf(entries: readonly [number, number | null][]): ProbeLog {
@@ -22,7 +30,7 @@ function logOf(entries: readonly [number, number | null][]): ProbeLog {
 
 // 지연 값들로 단계 결과를 만듦
 function latencyOf(latencies: readonly number[], sent = latencies.length): StageLatency {
-  return { sent, received: latencies.length, missing: sent - latencies.length, summary: summarize(latencies) }
+  return summarizeStage(latencies, sent)
 }
 
 describe('parseStages', () => {
@@ -165,6 +173,8 @@ describe('stageLatency', () => {
     assert.equal(result.received, 1)
     assert.equal(result.missing, 1)
     assert.equal(result.summary.max, 500)
+    // 2개 중 1개 미도착이면 p95 자리가 미도착에 걸림
+    assert.equal(result.p95WithMissing, Number.POSITIVE_INFINITY)
   })
 
   it('여러 문서의 기록을 합쳐 한 번에 백분위를 구함', () => {
@@ -179,6 +189,53 @@ describe('stageLatency', () => {
     assert.equal(result.sent, 0)
     assert.equal(result.summary.count, 0)
     assert.ok(Number.isNaN(result.summary.p95))
+    assert.ok(Number.isNaN(result.p95WithMissing))
+  })
+})
+
+describe('summarizeStage', () => {
+  it('미도착이 없으면 판정용 p95는 받은 표본의 p95와 같음', () => {
+    const stage = summarizeStage([30, 10, 20, 40], 4)
+    assert.equal(stage.p95WithMissing, stage.summary.p95)
+  })
+
+  it('미도착이 p95 자리에 걸리지 않아도 보낸 개수로 자리를 정하므로 값이 커짐', () => {
+    // 1~20ms 20개 + 미도착 1개 = 보냄 21개: 자리 (21-1)×0.95 = 19 → 정렬한 20번째 값 20ms
+    // 받은 20개만 보면 자리 (20-1)×0.95 = 18.05 → 19.05ms
+    const stage = summarizeStage(Array.from({ length: 20 }, (_, i) => i + 1), 21)
+    assert.equal(stage.missing, 1)
+    assert.ok(Math.abs(stage.summary.p95 - 19.05) < 1e-9)
+    assert.equal(stage.p95WithMissing, 20)
+  })
+})
+
+describe('isOverLimit', () => {
+  // 지연 value인 표본 count개
+  const repeat = (count: number, value: number) => Array.from({ length: count }, () => value)
+
+  it('100개 중 1개만 10ms에 받고 99개 미도착: 받은 p95는 10ms지만 기준을 넘은 것으로 봄', () => {
+    const stage = latencyOf([10], 100)
+    assert.equal(stage.summary.p95, 10)
+    assert.equal(stage.p95WithMissing, Number.POSITIVE_INFINITY)
+    assert.equal(isOverLimit(stage), true)
+  })
+
+  it('100개 중 하나도 받지 못하면 넘은 것', () => {
+    assert.equal(isOverLimit(latencyOf([], 100)), true)
+  })
+
+  it('100개 중 96개를 50ms에 받으면(미도착 4개) 기준 안', () => {
+    const stage = latencyOf(repeat(96, 50), 100)
+    assert.equal(stage.p95WithMissing, 50)
+    assert.equal(isOverLimit(stage), false)
+  })
+
+  it('100개 중 95개를 50ms에 받으면(미도착 5개) 넘은 것: 자리 99×0.95 = 94.05의 뒤 칸이 미도착', () => {
+    assert.equal(isOverLimit(latencyOf(repeat(95, 50), 100)), true)
+  })
+
+  it('보낸 것이 없으면 판단하지 않음 (넘지 않은 것으로 나옴)', () => {
+    assert.equal(isOverLimit(latencyOf([], 0)), false)
   })
 })
 
