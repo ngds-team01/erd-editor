@@ -70,7 +70,13 @@ export function kube(target: KubeTarget) {
   // 편집 서버 파드의 /metrics 글 (파드 안에서 wget, README의 확인 방법과 같음)
   const metrics = async (pod: string): Promise<string> => run(['exec', pod, '--', 'wget', '-qO-', 'localhost:8080/metrics'])
 
-  return { run, pods, replicas, hpaOn, metrics }
+  // 컨테이너의 CPU 사용·제한 기록 (cgroup v2는 /sys/fs/cgroup/cpu.stat, v1은 /sys/fs/cgroup/cpu/cpu.stat)
+  const cpuStat = async (pod: string): Promise<CpuStat> =>
+    parseCpuStat(
+      await run(['exec', pod, '--', 'sh', '-c', 'cat /sys/fs/cgroup/cpu.stat 2>/dev/null || cat /sys/fs/cgroup/cpu/cpu.stat']),
+    )
+
+  return { run, pods, replicas, hpaOn, metrics, cpuStat }
 }
 
 export type Kube = ReturnType<typeof kube>
@@ -175,6 +181,52 @@ export function histogramQuantile(histogram: Histogram, q: number): number {
     lowerCount = bucket.count
   }
   return lowerLe
+}
+
+// ---- CPU 제한 (cgroup cpu.stat) ----
+
+// 컨테이너가 켜진 뒤로 쌓인 값. CPU limit은 100ms 구간(period)마다 쓸 수 있는 시간을 정하고,
+// 그 구간에 몫을 다 쓰면 구간이 끝날 때까지 멈춤(throttled)
+export type CpuStat = {
+  // limit이 적용된 구간 수, limit이 없으면 0
+  periods: number
+  // 그중 몫을 다 써서 멈춘 구간 수
+  throttledPeriods: number
+  // 멈춰 있던 시간 합(ms)
+  throttledMs: number
+  // CPU를 쓴 시간 합(ms), v1에는 이 파일에 없어서 null
+  usageMs: number | null
+}
+
+// v2: usage_usec, nr_periods, nr_throttled, throttled_usec (마이크로초)
+// v1: nr_periods, nr_throttled, throttled_time (나노초)
+export function parseCpuStat(text: string): CpuStat {
+  const values = new Map<string, number>()
+  for (const line of text.split('\n')) {
+    const [key, value] = line.trim().split(/\s+/)
+    if (key && value !== undefined) {
+      values.set(key, Number(value))
+    }
+  }
+  const throttledUsec = values.get('throttled_usec')
+  const throttledNs = values.get('throttled_time')
+  const usageUsec = values.get('usage_usec')
+  return {
+    periods: values.get('nr_periods') ?? 0,
+    throttledPeriods: values.get('nr_throttled') ?? 0,
+    throttledMs: throttledUsec !== undefined ? throttledUsec / 1000 : throttledNs !== undefined ? throttledNs / 1e6 : 0,
+    usageMs: usageUsec !== undefined ? usageUsec / 1000 : null,
+  }
+}
+
+// 실행 뒤 값 − 실행 전 값 = 이 실행 동안의 사용·제한
+export function cpuStatDiff(after: CpuStat, before: CpuStat): CpuStat {
+  return {
+    periods: after.periods - before.periods,
+    throttledPeriods: after.throttledPeriods - before.throttledPeriods,
+    throttledMs: after.throttledMs - before.throttledMs,
+    usageMs: after.usageMs !== null && before.usageMs !== null ? after.usageMs - before.usageMs : null,
+  }
 }
 
 // ---- 하위 프로세스 (Ctrl+C 때 함께 끝냄) ----

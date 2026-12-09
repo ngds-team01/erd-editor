@@ -2,7 +2,7 @@
 // 계산만 하고 파일·kubectl은 건드리지 않음 (exp1Report.test.ts)
 import { parseCsv } from './exp2Report'
 import { histogramQuantile } from './kube'
-import type { Histogram } from './kube'
+import type { CpuStat, Histogram } from './kube'
 import { toCsv } from './results'
 import { P95_LIMIT_MS, summarizeStage } from './stages'
 import type { StageLatency } from './stages'
@@ -62,6 +62,28 @@ export type Exp1Run = {
   // 서버가 잰 파드 간 지연 (두 파드의 editor_sync_latency_seconds, 실행 뒤 − 실행 전, 단위 초)
   // 측정용 변경만이 아니라 이 실행의 모든 update가 들어 있음. 파드가 바뀌었거나 읽지 못했으면 null
   serverLatency: Histogram | null
+  // 편집 서버 파드마다 이 실행 동안의 CPU 사용·제한 (cpu.stat 실행 뒤 − 실행 전)
+  // elapsedMs: 두 번 읽은 사이의 시간. 파드가 바뀌었거나 읽지 못했으면 null
+  cpu: { pod: string; stat: CpuStat; elapsedMs: number }[] | null
+}
+
+// 파드 하나의 CPU 요약: 제한에 걸린 구간 비율, 멈춘 시간(ms), 평균 사용 코어 수
+export type PodCpu = { pod: string; throttledRatio: number; throttledMs: number; usageCores: number }
+
+export function podCpu(entry: { pod: string; stat: CpuStat; elapsedMs: number }): PodCpu {
+  const { stat, elapsedMs } = entry
+  return {
+    pod: entry.pod,
+    throttledRatio: stat.periods > 0 ? stat.throttledPeriods / stat.periods : Number.NaN,
+    throttledMs: stat.throttledMs,
+    usageCores: stat.usageMs !== null && elapsedMs > 0 ? stat.usageMs / elapsedMs : Number.NaN,
+  }
+}
+
+// 가장 오래 멈춘 파드 (부하가 몰린 홈 파드일 것), 기록이 없으면 null
+export function mostThrottled(run: Exp1Run): PodCpu | null {
+  const pods = (run.cpu ?? []).map(podCpu)
+  return pods.reduce<PodCpu | null>((worst, pod) => (worst === null || pod.throttledMs > worst.throttledMs ? pod : worst), null)
 }
 
 // 서버 측 지연의 분위수(ms), 없으면 NaN
@@ -198,8 +220,8 @@ export function exp1Report(runs: readonly Exp1Run[], experimentCase: Exp1Case): 
   const lines = [
     '## 회차별',
     '',
-    '| 접속자 | 회차 | 요약에 씀 | update p50 / p95 / p99 (ms) | 미도착 | awareness p50 / p95 / p99 (ms) | 미도착 | 서버 측 파드 간 p50 / p95 (ms) | 편집 (부하 봇) | 바쁜 시간 (측정 / 부하) | 비고 |',
-    '| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |',
+    '| 접속자 | 회차 | 요약에 씀 | update p50 / p95 / p99 (ms) | 미도착 | awareness p50 / p95 / p99 (ms) | 미도착 | 서버 측 파드 간 p50 / p95 (ms) | CPU 제한 (걸린 구간 · 멈춘 시간 · 평균 사용) | 편집 (부하 봇) | 바쁜 시간 (측정 / 부하) | 비고 |',
+    '| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |',
   ]
   for (const run of runs) {
     const reasons = excludeReasons(run, experimentCase)
@@ -207,9 +229,15 @@ export function exp1Report(runs: readonly Exp1Run[], experimentCase: Exp1Case): 
     const actions = run.summary === null ? '-' : `${run.summary.actions || '-'} (${run.summary.load_actions || '0'})`
     const busy = `${percent(num(run.summary, 'event_loop_utilization'))} / ${percent(num(run.summary, 'load_event_loop_utilization_max'))}`
     const server = `${ms(serverQuantileMs(run, 0.5))} / ${ms(serverQuantileMs(run, 0.95))}`
+    const worst = mostThrottled(run)
+    const cpu =
+      worst === null
+        ? '-'
+        : `${percent(worst.throttledRatio)} · ${Math.round(worst.throttledMs)}ms · ` +
+          `${Number.isFinite(worst.usageCores) ? worst.usageCores.toFixed(2) : '-'}코어`
     lines.push(
       `| ${run.users} | ${run.rep} | ${reasons.length === 0 ? 'O' : 'X'} | ${runLatencyCells(run, 'update')} | ` +
-        `${runLatencyCells(run, 'awareness')} | ${server} | ${actions} | ${busy} | ${notes.join(', ')} |`,
+        `${runLatencyCells(run, 'awareness')} | ${server} | ${cpu} | ${actions} | ${busy} | ${notes.join(', ')} |`,
     )
   }
 
@@ -243,6 +271,8 @@ export function exp1Report(runs: readonly Exp1Run[], experimentCase: Exp1Case): 
   lines.push(
     '- 서버 측 파드 간 지연은 서버가 다른 파드의 update를 받은 순간까지만 잰 값이라 봇이 잰 update 지연보다 작거나 같아야 함. ' +
       '버킷 경계(1·2.5·5·10·25·50·100·200ms …)로 추정한 값이라 대략적인 비교에만 씀',
+    '- CPU 제한은 편집 서버 파드 중 가장 오래 멈춘 파드의 값. 걸린 구간은 CPU limit을 다 써서 100ms 구간이 끝날 때까지 멈춘 구간의 비율이고, ' +
+      '멈춘 시간이 길면 측정 지연에 CPU limit 때문에 기다린 시간이 섞인 것',
   )
   const excluded = runs.filter((run) => excludeReasons(run, experimentCase).length > 0).length
   if (excluded > 0) {
@@ -258,6 +288,7 @@ export function runsCsv(runs: readonly Exp1Run[], experimentCase: Exp1Case): str
   const header = [
     ...['case', 'users', 'rep', 'used', 'notes', 'shared', 'pods_changed', 'port_forward_lost', 'exit_code', 'result_dir'],
     ...['server_sync_count', 'server_sync_p50_ms', 'server_sync_p95_ms'],
+    ...['cpu_throttled_ratio_max', 'cpu_throttled_ms_max', 'cpu_usage_cores_max'],
     ...summaryKeys,
   ]
   const round = (value: number) => (Number.isFinite(value) ? Math.round(value * 1000) / 1000 : null)
@@ -265,6 +296,12 @@ export function runsCsv(runs: readonly Exp1Run[], experimentCase: Exp1Case): str
     header,
     runs.map((run) => {
       const reasons = excludeReasons(run, experimentCase)
+      // 값마다 두 파드 중 큰 값, 값이 없으면 NaN (빈칸)
+      const pods = (run.cpu ?? []).map(podCpu)
+      const cpuMax = (pick: (pod: PodCpu) => number) => {
+        const values = pods.map(pick).filter(Number.isFinite)
+        return values.length === 0 ? Number.NaN : Math.max(...values)
+      }
       return [
         experimentCase,
         run.users,
@@ -279,6 +316,9 @@ export function runsCsv(runs: readonly Exp1Run[], experimentCase: Exp1Case): str
         run.serverLatency?.count ?? null,
         round(serverQuantileMs(run, 0.5)),
         round(serverQuantileMs(run, 0.95)),
+        round(cpuMax((pod) => pod.throttledRatio)),
+        round(cpuMax((pod) => pod.throttledMs)),
+        round(cpuMax((pod) => pod.usageCores)),
         ...summaryKeys.map((key) => run.summary?.[key] ?? null),
       ]
     }),

@@ -8,6 +8,7 @@ import { parseCsv } from './exp2Report'
 import {
   addHistograms,
   collectMeta,
+  cpuStatDiff,
   histogramDiff,
   kube,
   LOADTEST_DIR,
@@ -18,7 +19,7 @@ import {
   sleep,
   startBot,
 } from './kube'
-import type { Histogram, Kube, PodInfo, PortForward } from './kube'
+import type { CpuStat, Histogram, Kube, PodInfo, PortForward } from './kube'
 import { timestampForDir } from './results'
 
 // 제안서 조건: 편집 서버 파드 2개
@@ -139,6 +140,29 @@ async function syncLatency(k: Kube, pods: readonly PodInfo[]): Promise<Histogram
   }
 }
 
+// 파드마다 cpu.stat과 읽은 시각, 읽지 못하면 null
+type CpuReading = { at: number; stats: { pod: string; stat: CpuStat }[] }
+
+async function readCpu(k: Kube, pods: readonly PodInfo[]): Promise<CpuReading | null> {
+  try {
+    const stats = await Promise.all(pods.map(async (pod) => ({ pod: pod.name, stat: await k.cpuStat(pod.name) })))
+    return { at: Date.now(), stats }
+  } catch {
+    return null
+  }
+}
+
+// 두 번 읽은 값의 차이 = 이 실행 동안의 CPU 사용·제한
+function cpuDuring(before: CpuReading | null, after: CpuReading | null): Exp1Run['cpu'] {
+  if (before === null || after === null) {
+    return null
+  }
+  return after.stats.map(({ pod, stat }) => {
+    const start = before.stats.find((entry) => entry.pod === pod)
+    return { pod, stat: start ? cpuStatDiff(stat, start.stat) : stat, elapsedMs: after.at - before.at }
+  })
+}
+
 // 두 파드 모두 SHARED 문서가 있는지, 읽지 못하면 null
 async function bothShared(k: Kube, pods: readonly PodInfo[]): Promise<boolean | null> {
   try {
@@ -179,6 +203,7 @@ async function runOnce(options: Options, k: Kube, outDir: string, stamp: string,
     console.log(`  보내는 봇 → ${sender.pod} (${sender.url}) · 받는 봇 → ${receiver.pod} (${receiver.url})`)
 
     const latencyBefore = await syncLatency(k, pods)
+    const cpuBefore = await readCpu(k, pods)
     const args = [
       ...['--url', options.url, '--doc', docId, '--bots', String(layout.bots)],
       ...(layout.loadBots > 0 ? ['--load-bots', String(layout.loadBots), '--load-processes', String(layout.loadProcesses)] : []),
@@ -205,6 +230,7 @@ async function runOnce(options: Options, k: Kube, outDir: string, stamp: string,
     // 파드가 바뀌면 카운터가 처음부터 다시 쌓이므로 실행 전후 차이를 낼 수 없음
     const latencyAfter = changed ? null : await syncLatency(k, pods)
     const serverLatency = latencyBefore && latencyAfter ? histogramDiff(latencyAfter, latencyBefore) : null
+    const cpu = changed ? null : cpuDuring(cpuBefore, await readCpu(k, pods))
 
     const read = (file: string) => (resultDir ? readFileSync(path.join(resultDir, file), 'utf8') : null)
     let summary: Record<string, string> | null = null
@@ -226,6 +252,7 @@ async function runOnce(options: Options, k: Kube, outDir: string, stamp: string,
       podsChanged: changed,
       portForwardLost,
       serverLatency,
+      cpu,
     }
   } finally {
     forwards.forEach((forward) => forward.stop())

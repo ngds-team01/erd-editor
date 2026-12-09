@@ -8,6 +8,8 @@ import {
   excludeReasons,
   exp1Report,
   layoutFor,
+  mostThrottled,
+  podCpu,
   readLatencies,
   runsCsv,
   summarizeUsers,
@@ -48,6 +50,7 @@ function run(overrides: Partial<Exp1Run> = {}, summary: Record<string, string> =
     podsChanged: false,
     portForwardLost: false,
     serverLatency: null,
+    cpu: null,
     ...overrides,
   }
 }
@@ -181,7 +184,7 @@ describe('exp1Report', () => {
 
   it('실행이 실패한 회차도 표에 남김', () => {
     const text = exp1Report([run({ summary: null, exitCode: 1 })], 'shared')
-    assert.match(text, /\| 100 \| 1 \| X \| - \| - \| - \| - \| - \/ - \| - \| - \/ - \| 실행 실패 \(종료 코드 1\) \|/)
+    assert.match(text, /\| 100 \| 1 \| X \| - \| - \| - \| - \| - \/ - \| - \| - \| - \/ - \| 실행 실패 \(종료 코드 1\) \|/)
     assert.match(text, /판정 못 함/)
   })
 })
@@ -201,7 +204,7 @@ describe('서버 측 지연', () => {
 
   it('회차 표에 히스토그램으로 추정한 p50·p95를 ms로 적음', () => {
     const text = exp1Report([run({ serverLatency })], 'shared')
-    assert.match(text, /\| 1\.0 \/ 55\.0 \| 700 \(14000\) \|/)
+    assert.match(text, /\| 1\.0 \/ 55\.0 \| - \| 700 \(14000\) \|/)
   })
 
   it('runs.csv에 표본 수와 p50·p95를 적고, 없으면 빈칸', () => {
@@ -210,6 +213,35 @@ describe('서버 측 지연', () => {
     assert.equal(withServer.server_sync_p50_ms, '1')
     assert.equal(withServer.server_sync_p95_ms, '55')
     assert.equal(without.server_sync_count, '')
+  })
+})
+
+describe('CPU 제한', () => {
+  // 180초 동안: 파드 a는 1800구간 중 90구간 멈춤(5%) · 1200ms · 평균 0.9코어, 파드 b는 거의 안 씀
+  const cpu = [
+    { pod: 'editor-a', stat: { periods: 1800, throttledPeriods: 90, throttledMs: 1200, usageMs: 162_000 }, elapsedMs: 180_000 },
+    { pod: 'editor-b', stat: { periods: 1800, throttledPeriods: 0, throttledMs: 0, usageMs: 18_000 }, elapsedMs: 180_000 },
+  ]
+
+  it('가장 오래 멈춘 파드를 고름', () => {
+    assert.deepEqual(mostThrottled(run({ cpu })), { pod: 'editor-a', throttledRatio: 0.05, throttledMs: 1200, usageCores: 0.9 })
+    assert.equal(mostThrottled(run()), null)
+  })
+
+  it('CPU limit이 없거나 사용 시간이 없으면 그 값은 NaN', () => {
+    const entry = { pod: 'editor-a', stat: { periods: 0, throttledPeriods: 0, throttledMs: 0, usageMs: null }, elapsedMs: 1000 }
+    const result = podCpu(entry)
+    assert.ok(Number.isNaN(result.throttledRatio))
+    assert.ok(Number.isNaN(result.usageCores))
+  })
+
+  it('회차 표와 runs.csv에 적음', () => {
+    assert.match(exp1Report([run({ cpu })], 'shared'), /\| 5% · 1200ms · 0\.90코어 \|/)
+    const [withCpu, without] = parseCsv(runsCsv([run({ cpu }), run({ rep: 2 })], 'shared'))
+    assert.equal(withCpu.cpu_throttled_ratio_max, '0.05')
+    assert.equal(withCpu.cpu_throttled_ms_max, '1200')
+    assert.equal(withCpu.cpu_usage_cores_max, '0.9')
+    assert.equal(without.cpu_throttled_ms_max, '')
   })
 })
 

@@ -2,7 +2,18 @@
 // 실행: npm test
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
-import { addHistograms, cpuModel, histogramDiff, histogramQuantile, metricValue, portForward, readHistogram, sleep } from './kube'
+import {
+  addHistograms,
+  cpuModel,
+  cpuStatDiff,
+  histogramDiff,
+  histogramQuantile,
+  metricValue,
+  parseCpuStat,
+  portForward,
+  readHistogram,
+  sleep,
+} from './kube'
 import type { Histogram } from './kube'
 
 // 편집 서버 /metrics 모양 (prom-client 출력)
@@ -87,6 +98,34 @@ describe('cpuModel', () => {
     const text = 'processor\t: 0\nmodel name\t: Intel(R) Core(TM) i7-1165G7 @ 2.80GHz\n\nprocessor\t: 1\nmodel name\t: other\n'
     assert.equal(cpuModel(text), 'Intel(R) Core(TM) i7-1165G7 @ 2.80GHz')
     assert.equal(cpuModel('processor : 0\n'), null)
+  })
+})
+
+describe('parseCpuStat', () => {
+  it('cgroup v2: 마이크로초 값을 ms로', () => {
+    const text = 'usage_usec 5000000\nuser_usec 4000000\nsystem_usec 1000000\nnr_periods 100\nnr_throttled 7\nthrottled_usec 250000\n'
+    assert.deepEqual(parseCpuStat(text), { periods: 100, throttledPeriods: 7, throttledMs: 250, usageMs: 5000 })
+  })
+
+  it('cgroup v1: 나노초 값을 ms로, 사용 시간은 없음', () => {
+    const text = 'nr_periods 100\nnr_throttled 7\nthrottled_time 250000000\n'
+    assert.deepEqual(parseCpuStat(text), { periods: 100, throttledPeriods: 7, throttledMs: 250, usageMs: null })
+  })
+
+  it('CPU limit이 없으면 구간 0', () => {
+    assert.deepEqual(parseCpuStat('usage_usec 1000\nuser_usec 1000\nsystem_usec 0\n'), {
+      periods: 0,
+      throttledPeriods: 0,
+      throttledMs: 0,
+      usageMs: 1,
+    })
+  })
+
+  it('실행 뒤 − 실행 전', () => {
+    const before = { periods: 100, throttledPeriods: 7, throttledMs: 250, usageMs: 5000 }
+    const after = { periods: 400, throttledPeriods: 37, throttledMs: 1250, usageMs: 32000 }
+    assert.deepEqual(cpuStatDiff(after, before), { periods: 300, throttledPeriods: 30, throttledMs: 1000, usageMs: 27000 })
+    assert.equal(cpuStatDiff(after, { ...before, usageMs: null }).usageMs, null)
   })
 })
 
