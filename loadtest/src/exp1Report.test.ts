@@ -47,6 +47,7 @@ function run(overrides: Partial<Exp1Run> = {}, summary: Record<string, string> =
     shared: true,
     podsChanged: false,
     portForwardLost: false,
+    serverLatency: null,
     ...overrides,
   }
 }
@@ -180,8 +181,35 @@ describe('exp1Report', () => {
 
   it('실행이 실패한 회차도 표에 남김', () => {
     const text = exp1Report([run({ summary: null, exitCode: 1 })], 'shared')
-    assert.match(text, /\| 100 \| 1 \| X \| - \| - \| - \| - \| - \| - \/ - \| 실행 실패 \(종료 코드 1\) \|/)
+    assert.match(text, /\| 100 \| 1 \| X \| - \| - \| - \| - \| - \/ - \| - \| - \/ - \| 실행 실패 \(종료 코드 1\) \|/)
     assert.match(text, /판정 못 함/)
+  })
+})
+
+describe('서버 측 지연', () => {
+  // 1ms 이하 50개, 10ms 이하 90개, 100ms 이하 100개 (단위 초)
+  const serverLatency = {
+    buckets: [
+      { le: 0.001, count: 50 },
+      { le: 0.01, count: 90 },
+      { le: 0.1, count: 100 },
+      { le: Number.POSITIVE_INFINITY, count: 100 },
+    ],
+    sum: 0.5,
+    count: 100,
+  }
+
+  it('회차 표에 히스토그램으로 추정한 p50·p95를 ms로 적음', () => {
+    const text = exp1Report([run({ serverLatency })], 'shared')
+    assert.match(text, /\| 1\.0 \/ 55\.0 \| 700 \(14000\) \|/)
+  })
+
+  it('runs.csv에 표본 수와 p50·p95를 적고, 없으면 빈칸', () => {
+    const [withServer, without] = parseCsv(runsCsv([run({ serverLatency }), run({ rep: 2 })], 'shared'))
+    assert.equal(withServer.server_sync_count, '100')
+    assert.equal(withServer.server_sync_p50_ms, '1')
+    assert.equal(withServer.server_sync_p95_ms, '55')
+    assert.equal(without.server_sync_count, '')
   })
 })
 

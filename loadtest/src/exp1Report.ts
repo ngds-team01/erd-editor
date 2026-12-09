@@ -1,6 +1,8 @@
 // 실험 1 결과 정리 (exp1.ts가 씀): 접속자 수별 봇 구성, 하위 실행(index.ts)의 CSV를 읽어 회차 표·접속자 수별 요약·성공 기준 판정
 // 계산만 하고 파일·kubectl은 건드리지 않음 (exp1Report.test.ts)
 import { parseCsv } from './exp2Report'
+import { histogramQuantile } from './kube'
+import type { Histogram } from './kube'
 import { toCsv } from './results'
 import { P95_LIMIT_MS, summarizeStage } from './stages'
 import type { StageLatency } from './stages'
@@ -57,6 +59,14 @@ export type Exp1Run = {
   podsChanged: boolean
   // 실행 중 port-forward가 끊겼는지
   portForwardLost: boolean
+  // 서버가 잰 파드 간 지연 (두 파드의 editor_sync_latency_seconds, 실행 뒤 − 실행 전, 단위 초)
+  // 측정용 변경만이 아니라 이 실행의 모든 update가 들어 있음. 파드가 바뀌었거나 읽지 못했으면 null
+  serverLatency: Histogram | null
+}
+
+// 서버 측 지연의 분위수(ms), 없으면 NaN
+export function serverQuantileMs(run: Exp1Run, q: number): number {
+  return run.serverLatency === null ? Number.NaN : histogramQuantile(run.serverLatency, q) * 1000
 }
 
 // samples.csv → 경로별 지연(ms)
@@ -188,17 +198,18 @@ export function exp1Report(runs: readonly Exp1Run[], experimentCase: Exp1Case): 
   const lines = [
     '## 회차별',
     '',
-    '| 접속자 | 회차 | 요약에 씀 | update p50 / p95 / p99 (ms) | 미도착 | awareness p50 / p95 / p99 (ms) | 미도착 | 편집 (부하 봇) | 바쁜 시간 (측정 / 부하) | 비고 |',
-    '| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |',
+    '| 접속자 | 회차 | 요약에 씀 | update p50 / p95 / p99 (ms) | 미도착 | awareness p50 / p95 / p99 (ms) | 미도착 | 서버 측 파드 간 p50 / p95 (ms) | 편집 (부하 봇) | 바쁜 시간 (측정 / 부하) | 비고 |',
+    '| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |',
   ]
   for (const run of runs) {
     const reasons = excludeReasons(run, experimentCase)
     const notes = [...reasons, ...warnings(run)]
     const actions = run.summary === null ? '-' : `${run.summary.actions || '-'} (${run.summary.load_actions || '0'})`
     const busy = `${percent(num(run.summary, 'event_loop_utilization'))} / ${percent(num(run.summary, 'load_event_loop_utilization_max'))}`
+    const server = `${ms(serverQuantileMs(run, 0.5))} / ${ms(serverQuantileMs(run, 0.95))}`
     lines.push(
       `| ${run.users} | ${run.rep} | ${reasons.length === 0 ? 'O' : 'X'} | ${runLatencyCells(run, 'update')} | ` +
-        `${runLatencyCells(run, 'awareness')} | ${actions} | ${busy} | ${notes.join(', ')} |`,
+        `${runLatencyCells(run, 'awareness')} | ${server} | ${actions} | ${busy} | ${notes.join(', ')} |`,
     )
   }
 
@@ -229,6 +240,10 @@ export function exp1Report(runs: readonly Exp1Run[], experimentCase: Exp1Case): 
   } else {
     lines.push('- 파드 1개 기준값 (파드 안 경로). 성공 기준 판정에는 쓰지 않음')
   }
+  lines.push(
+    '- 서버 측 파드 간 지연은 서버가 다른 파드의 update를 받은 순간까지만 잰 값이라 봇이 잰 update 지연보다 작거나 같아야 함. ' +
+      '버킷 경계(1·2.5·5·10·25·50·100·200ms …)로 추정한 값이라 대략적인 비교에만 씀',
+  )
   const excluded = runs.filter((run) => excludeReasons(run, experimentCase).length > 0).length
   if (excluded > 0) {
     lines.push(`- 요약에서 뺀 회차 ${excluded}개 (회차별 표의 비고). 지연은 따로 기록만 함`)
@@ -240,7 +255,12 @@ export function exp1Report(runs: readonly Exp1Run[], experimentCase: Exp1Case): 
 // summary.csv는 실행마다 열 순서가 같으므로(README) 처음 읽은 회차의 열 이름을 씀
 export function runsCsv(runs: readonly Exp1Run[], experimentCase: Exp1Case): string {
   const summaryKeys = Object.keys(runs.find((run) => run.summary !== null)?.summary ?? {})
-  const header = ['case', 'users', 'rep', 'used', 'notes', 'shared', 'pods_changed', 'port_forward_lost', 'exit_code', 'result_dir', ...summaryKeys]
+  const header = [
+    ...['case', 'users', 'rep', 'used', 'notes', 'shared', 'pods_changed', 'port_forward_lost', 'exit_code', 'result_dir'],
+    ...['server_sync_count', 'server_sync_p50_ms', 'server_sync_p95_ms'],
+    ...summaryKeys,
+  ]
+  const round = (value: number) => (Number.isFinite(value) ? Math.round(value * 1000) / 1000 : null)
   return toCsv(
     header,
     runs.map((run) => {
@@ -256,6 +276,9 @@ export function runsCsv(runs: readonly Exp1Run[], experimentCase: Exp1Case): str
         run.portForwardLost,
         run.exitCode,
         run.resultDir,
+        run.serverLatency?.count ?? null,
+        round(serverQuantileMs(run, 0.5)),
+        round(serverQuantileMs(run, 0.95)),
         ...summaryKeys.map((key) => run.summary?.[key] ?? null),
       ]
     }),
