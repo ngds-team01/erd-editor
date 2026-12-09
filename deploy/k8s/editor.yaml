@@ -63,6 +63,17 @@ spec:
           envFrom:
             - secretRef:
                 name: s3-credentials
+          # 실험 조건 고정: 클러스터 PC가 바뀌어도 파드 하나가 쓰는 CPU·메모리 몫이 같게 함
+          # - CPU 1코어: 편집 서버는 Node 스레드 하나라 1코어 남짓이 상한, PC의 코어 수와 관계없이 같은 몫
+          # - requests = limits: 다른 파드 때문에 CPU를 덜 받지 않게 (Guaranteed)
+          # - 메모리 1Gi: 측정값이 없어 여유 있게 잡음. 넘으면 OOMKilled로 재시작되므로 실험 전 사용량을 확인
+          resources:
+            requests:
+              cpu: "1"
+              memory: 1Gi
+            limits:
+              cpu: "1"
+              memory: 1Gi
           readinessProbe:
             httpGet:
               path: /readyz
