@@ -9,6 +9,7 @@ import { startServer, waitFor } from './testServer'
 function groupOptions(url: string, overrides: Partial<DocGroupOptions> = {}): DocGroupOptions {
   return {
     url,
+    senderUrl: url,
     receiverUrl: url,
     docId: 'group-test',
     firstIndex: 0,
@@ -75,6 +76,28 @@ describe('createDocGroup', () => {
     } finally {
       group.destroy()
       await server.stop()
+    }
+  })
+
+  it('보내는 봇은 senderUrl, 받는 봇은 receiverUrl, 나머지(편집하는 봇·관찰자)는 url로 붙음', async () => {
+    // 서버 셋을 파드 셋처럼 씀: 편집하는 봇 = HAProxy 입구, 보내는 봇 = 파드 1, 받는 봇 = 파드 2
+    const entry = await startServer()
+    const senderPod = await startServer()
+    const receiverPod = await startServer()
+    const group = await createDocGroup(
+      groupOptions(entry.url, { senderUrl: senderPod.url, receiverUrl: receiverPod.url, probe: true }),
+    )
+    try {
+      await group.waitSynced(2000)
+      await waitFor(() => entry.connections() === 2 && senderPod.connections() === 1 && receiverPod.connections() === 1)
+
+      await group.connectObserver(2000)
+      await waitFor(() => entry.connections() === 3)
+      assert.equal(senderPod.connections(), 1)
+      assert.equal(receiverPod.connections(), 1)
+    } finally {
+      group.destroy()
+      await Promise.all([entry.stop(), senderPod.stop(), receiverPod.stop()])
     }
   })
 })

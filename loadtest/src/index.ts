@@ -85,6 +85,9 @@ function readOptions() {
       probe: { type: 'boolean', default: false },
       // 보내는 봇이 측정용 변경을 보내는 간격(ms)
       'probe-interval': { type: 'string', default: '200' },
+      // 보내는 봇만 붙일 주소, 예: kubectl port-forward로 연 특정 파드 (지정하지 않으면 --url)
+      // --receiver-url과 다른 파드를 주면 보내는 봇과 받는 봇이 항상 서로 다른 파드에 붙음 (실험 1)
+      'sender-url': { type: 'string' },
       // 받는 봇만 붙일 주소, 예: kubectl port-forward로 연 특정 파드 (지정하지 않으면 --url)
       'receiver-url': { type: 'string' },
       // 결과 폴더 이름 뒤에 붙는 이름, 예: --name exp1-100bots → results/20261123-191502-exp1-100bots/
@@ -114,6 +117,9 @@ function readOptions() {
     throw new Error(`--name 값은 영문, 숫자, _, - 로 1~40자여야 합니다: ${values.name}`)
   }
 
+  if (values['sender-url'] !== undefined && !values.probe) {
+    throw new Error('--sender-url은 --probe와 함께 써야 합니다')
+  }
   if (values['receiver-url'] !== undefined && !values.probe) {
     throw new Error('--receiver-url은 --probe와 함께 써야 합니다')
   }
@@ -147,6 +153,7 @@ function readOptions() {
     settleSec: positiveNumber('settle', values.settle),
     probe: values.probe,
     probeIntervalMs: positiveNumber('probe-interval', values['probe-interval']),
+    senderUrl: values['sender-url'] ?? values.url,
     receiverUrl: values['receiver-url'] ?? values.url,
     name: values.name,
     scenario,
@@ -294,6 +301,7 @@ async function main(): Promise<boolean> {
       for (let count = 0; count < plan.newDocs; count += 1) {
         const group = await createDocGroup({
           url: options.url,
+          senderUrl: options.senderUrl,
           receiverUrl: options.receiverUrl,
           docId: docIds[groups.length],
           firstIndex: nextIndex,
@@ -498,11 +506,11 @@ function printProbeTargets(groups: readonly DocGroup[]): void {
   if (probes.length === 0) {
     return
   }
-  const route = `${options.url} → ${options.receiverUrl}`
+  const route = `${options.senderUrl} → ${options.receiverUrl}`
   if (probes.length === 1) {
     const [{ sender, receiver }] = probes
     console.log(
-      `지연 측정 · ${options.probeIntervalMs}ms마다 · 보내는 봇(봇 ${sender.index}) ${options.url} → 받는 봇(봇 ${receiver.index}) ${options.receiverUrl}`,
+      `지연 측정 · ${options.probeIntervalMs}ms마다 · 보내는 봇(봇 ${sender.index}) ${options.senderUrl} → 받는 봇(봇 ${receiver.index}) ${options.receiverUrl}`,
     )
     return
   }
