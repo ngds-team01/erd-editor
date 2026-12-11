@@ -115,6 +115,7 @@ function num(summary: Record<string, string> | null, key: string): number {
 // 회차를 요약에서 빼야 하는 이유. 비어 있으면 쓸 수 있는 회차
 // - 파드가 바뀌었으면 지연에 끊긴 상태가 섞임 (README "서버가 감당하지 못할 때"), 따로 기록만 함
 // - shared에서 SHARED가 아니었으면 파드 간 경로를 재지 못한 것
+// 이유가 서버 문제인지 측정 문제인지는 runVerdict
 export function excludeReasons(run: Exp1Run, experimentCase: Exp1Case): string[] {
   const reasons: string[] = []
   if (run.summary === null) {
@@ -136,6 +137,22 @@ export function excludeReasons(run: Exp1Run, experimentCase: Exp1Case): string[]
   return reasons
 }
 
+// 회차 판정
+// - used: 요약에 씀
+// - measurement: 측정 문제 (port-forward 끊김, SHARED 확인 못 함, 실행 실패). 요약에서 빼고 다시 재면 됨
+// - server: 서버 문제 (파드 재시작 · 삭제, 수렴 실패). 서버가 버티지 못한 결과이므로 요약에서 빼되 따로 셈
+// 파드가 재시작되면 port-forward도 끊기고 SHARED도 확인하지 못하므로, 서버 문제가 있으면 측정 문제가 함께 있어도 server
+export type RunVerdict = 'used' | 'measurement' | 'server'
+
+export function runVerdict(run: Exp1Run, experimentCase: Exp1Case): RunVerdict {
+  if (run.podsChanged || (run.summary !== null && run.summary.passed !== 'true')) {
+    return 'server'
+  }
+  return excludeReasons(run, experimentCase).length === 0 ? 'used' : 'measurement'
+}
+
+const VERDICT_LABELS: Record<RunVerdict, string> = { used: 'O', measurement: 'X 측정', server: 'X 서버' }
+
 // 요약에서 빼지는 않지만 함께 봐야 할 것: 봇 프로세스가 바빠 측정이 부풀었거나 편집 속도를 다 못 냈을 수 있음
 export function warnings(run: Exp1Run): string[] {
   const notes: string[] = []
@@ -150,10 +167,12 @@ export function warnings(run: Exp1Run): string[] {
 
 // 접속자 수 하나의 요약: 쓸 수 있는 회차의 표본을 모아 한 번에 계산
 // 보낸 수는 회차마다의 *_sent를 더함 → 못 받은 것은 무한히 늦은 것으로 쳐서 판정 (단계 부하와 같은 방식)
+// serverRuns: 서버 문제 회차 수 (요약 표본에는 넣지 않음)
 export type UsersSummary = {
   users: number
   runs: number
   usedRuns: number
+  serverRuns: number
   update: StageLatency
   awareness: StageLatency
 }
@@ -162,12 +181,13 @@ export function summarizeUsers(runs: readonly Exp1Run[], experimentCase: Exp1Cas
   const users = [...new Set(runs.map((run) => run.users))].sort((a, b) => a - b)
   return users.map((count) => {
     const group = runs.filter((run) => run.users === count)
-    const used = group.filter((run) => excludeReasons(run, experimentCase).length === 0)
+    const used = group.filter((run) => runVerdict(run, experimentCase) === 'used')
     const sum = (key: string) => used.reduce((total, run) => total + num(run.summary, key), 0)
     return {
       users: count,
       runs: group.length,
       usedRuns: used.length,
+      serverRuns: group.filter((run) => runVerdict(run, experimentCase) === 'server').length,
       update: summarizeStage(used.flatMap((run) => run.latencies.update), sum('update_sent')),
       awareness: summarizeStage(used.flatMap((run) => run.latencies.awareness), sum('awareness_sent')),
     }
@@ -175,12 +195,17 @@ export function summarizeUsers(runs: readonly Exp1Run[], experimentCase: Exp1Cas
 }
 
 // 성공 기준 2 판정 (shared만): 100명 요약의 미도착 포함 update p95
+// 100명 회차 중 서버 문제가 하나라도 있으면 나머지 회차의 p95와 관계없이 미충족 (서버가 그 접속자 수를 버티지 못함)
 export type CriterionResult =
   | { status: 'met' | 'not-met'; p95: number }
+  | { status: 'server-failed'; serverRuns: number; runs: number }
   | { status: 'no-runs' }
 
 export function checkCriterion(summaries: readonly UsersSummary[]): CriterionResult {
   const target = summaries.find((summary) => summary.users === CRITERION_USERS)
+  if (target && target.serverRuns > 0) {
+    return { status: 'server-failed', serverRuns: target.serverRuns, runs: target.runs }
+  }
   if (!target || target.usedRuns === 0 || target.update.sent === 0) {
     return { status: 'no-runs' }
   }
@@ -236,7 +261,7 @@ export function exp1Report(runs: readonly Exp1Run[], experimentCase: Exp1Case): 
         : `${percent(worst.throttledRatio)} · ${Math.round(worst.throttledMs)}ms · ` +
           `${Number.isFinite(worst.usageCores) ? worst.usageCores.toFixed(2) : '-'}코어`
     lines.push(
-      `| ${run.users} | ${run.rep} | ${reasons.length === 0 ? 'O' : 'X'} | ${runLatencyCells(run, 'update')} | ` +
+      `| ${run.users} | ${run.rep} | ${VERDICT_LABELS[runVerdict(run, experimentCase)]} | ${runLatencyCells(run, 'update')} | ` +
         `${runLatencyCells(run, 'awareness')} | ${server} | ${cpu} | ${actions} | ${busy} | ${notes.join(', ')} |`,
     )
   }
@@ -246,12 +271,12 @@ export function exp1Report(runs: readonly Exp1Run[], experimentCase: Exp1Case): 
     '',
     '## 접속자 수별 (쓸 수 있는 회차의 표본을 모아 계산)',
     '',
-    '| 접속자 | 쓴 회차 | update p50 / p95 / p99 (ms) | 미도착 | 미도착 포함 update p95 (ms) | awareness p50 / p95 / p99 (ms) | 미도착 |',
-    '| --- | --- | --- | --- | --- | --- | --- |',
+    '| 접속자 | 쓴 회차 | 서버 문제 | update p50 / p95 / p99 (ms) | 미도착 | 미도착 포함 update p95 (ms) | awareness p50 / p95 / p99 (ms) | 미도착 |',
+    '| --- | --- | --- | --- | --- | --- | --- | --- |',
   )
   for (const summary of summaries) {
     lines.push(
-      `| ${summary.users} | ${summary.usedRuns}/${summary.runs} | ${latencyCells(summary.update)} | ` +
+      `| ${summary.users} | ${summary.usedRuns}/${summary.runs} | ${summary.serverRuns}/${summary.runs} | ${latencyCells(summary.update)} | ` +
         `${ms(summary.update.p95WithMissing)} | ${latencyCells(summary.awareness)} |`,
     )
   }
@@ -261,9 +286,11 @@ export function exp1Report(runs: readonly Exp1Run[], experimentCase: Exp1Case): 
     const criterion = checkCriterion(summaries)
     const label = `성공 기준 2 (${CRITERION_USERS}명 update p95 ≤ ${P95_LIMIT_MS}ms, 미도착 포함)`
     lines.push(
-      criterion.status === 'no-runs'
-        ? `- ${label}: 판정 못 함 (${CRITERION_USERS}명 회차 중 쓸 수 있는 것이 없음)`
-        : `- ${label}: ${criterion.status === 'met' ? '충족' : '미충족'} (${ms(criterion.p95)}ms)`,
+      criterion.status === 'server-failed'
+        ? `- ${label}: 미충족 (서버 문제 ${criterion.serverRuns}/${criterion.runs}회: 파드 재시작 또는 수렴 실패)`
+        : criterion.status === 'no-runs'
+          ? `- ${label}: 판정 못 함 (${CRITERION_USERS}명 회차 중 쓸 수 있는 것이 없음)`
+          : `- ${label}: ${criterion.status === 'met' ? '충족' : '미충족'} (${ms(criterion.p95)}ms)`,
     )
   } else {
     lines.push('- 파드 1개 기준값 (파드 안 경로). 성공 기준 판정에는 쓰지 않음')
@@ -274,9 +301,15 @@ export function exp1Report(runs: readonly Exp1Run[], experimentCase: Exp1Case): 
     '- CPU 제한은 편집 서버 파드 중 가장 오래 멈춘 파드의 값. 걸린 구간은 CPU limit을 다 써서 100ms 구간이 끝날 때까지 멈춘 구간의 비율이고, ' +
       '멈춘 시간이 길면 측정 지연에 CPU limit 때문에 기다린 시간이 섞인 것',
   )
-  const excluded = runs.filter((run) => excludeReasons(run, experimentCase).length > 0).length
-  if (excluded > 0) {
-    lines.push(`- 요약에서 뺀 회차 ${excluded}개 (회차별 표의 비고). 지연은 따로 기록만 함`)
+  const count = (verdict: RunVerdict) => runs.filter((run) => runVerdict(run, experimentCase) === verdict).length
+  if (count('measurement') > 0) {
+    lines.push(`- 측정 문제로 요약에서 뺀 회차 ${count('measurement')}개 (port-forward 끊김 · SHARED 확인 못 함 · 실행 실패). 다시 재면 됨`)
+  }
+  if (count('server') > 0) {
+    lines.push(
+      `- 서버 문제 회차 ${count('server')}개 (파드 재시작 · 수렴 실패). 서버가 그 접속자 수를 버티지 못한 결과로, ` +
+        '요약 표본에서는 빼고 접속자 수별 표의 "서버 문제"에 셈. 지연은 회차별 표에만 남김',
+    )
   }
   return lines.join('\n') + '\n'
 }
@@ -286,7 +319,7 @@ export function exp1Report(runs: readonly Exp1Run[], experimentCase: Exp1Case): 
 export function runsCsv(runs: readonly Exp1Run[], experimentCase: Exp1Case): string {
   const summaryKeys = Object.keys(runs.find((run) => run.summary !== null)?.summary ?? {})
   const header = [
-    ...['case', 'users', 'rep', 'used', 'notes', 'shared', 'pods_changed', 'port_forward_lost', 'exit_code', 'result_dir'],
+    ...['case', 'users', 'rep', 'used', 'verdict', 'notes', 'shared', 'pods_changed', 'port_forward_lost', 'exit_code', 'result_dir'],
     ...['server_sync_count', 'server_sync_p50_ms', 'server_sync_p95_ms'],
     ...['cpu_throttled_ratio_max', 'cpu_throttled_ms_max', 'cpu_usage_cores_max'],
     ...summaryKeys,
@@ -296,6 +329,7 @@ export function runsCsv(runs: readonly Exp1Run[], experimentCase: Exp1Case): str
     header,
     runs.map((run) => {
       const reasons = excludeReasons(run, experimentCase)
+      const verdict = runVerdict(run, experimentCase)
       // 값마다 두 파드 중 큰 값, 값이 없으면 NaN (빈칸)
       const pods = (run.cpu ?? []).map(podCpu)
       const cpuMax = (pick: (pod: PodCpu) => number) => {
@@ -306,7 +340,8 @@ export function runsCsv(runs: readonly Exp1Run[], experimentCase: Exp1Case): str
         experimentCase,
         run.users,
         run.rep,
-        reasons.length === 0,
+        verdict === 'used',
+        verdict,
         [...reasons, ...warnings(run)].join('; '),
         run.shared,
         run.podsChanged,

@@ -12,6 +12,7 @@ import {
   podCpu,
   readLatencies,
   runsCsv,
+  runVerdict,
   summarizeUsers,
   warnings,
 } from './exp1Report'
@@ -105,6 +106,28 @@ describe('excludeReasons', () => {
   })
 })
 
+describe('runVerdict', () => {
+  it('문제없으면 used', () => {
+    assert.equal(runVerdict(run(), 'shared'), 'used')
+  })
+
+  it('port-forward 끊김 · SHARED 확인 못 함 · 실행 실패만 있으면 측정 문제', () => {
+    assert.equal(runVerdict(run({ portForwardLost: true }), 'shared'), 'measurement')
+    assert.equal(runVerdict(run({ shared: null }), 'shared'), 'measurement')
+    assert.equal(runVerdict(run({ summary: null, exitCode: 1 }), 'shared'), 'measurement')
+  })
+
+  it('파드 재시작이나 수렴 실패는 서버 문제', () => {
+    assert.equal(runVerdict(run({ podsChanged: true }), 'shared'), 'server')
+    assert.equal(runVerdict(run({}, { passed: 'false' }), 'shared'), 'server')
+  })
+
+  it('서버 문제와 측정 문제가 함께 있으면 서버 문제 (재시작하면 port-forward도 끊기고 SHARED도 확인 못 함)', () => {
+    const restarted = run({ podsChanged: true, portForwardLost: true, shared: null }, { passed: 'false' })
+    assert.equal(runVerdict(restarted, 'shared'), 'server')
+  })
+})
+
 describe('warnings', () => {
   it('바쁜 시간이 50%를 넘은 프로세스를 적음', () => {
     assert.deepEqual(warnings(run()), [])
@@ -129,6 +152,7 @@ describe('summarizeUsers', () => {
     assert.equal(hundred.users, 100)
     assert.equal(hundred.runs, 3)
     assert.equal(hundred.usedRuns, 2)
+    assert.equal(hundred.serverRuns, 1)
     assert.equal(hundred.update.sent, 5)
     assert.equal(hundred.update.received, 4)
     assert.equal(hundred.update.missing, 1)
@@ -157,23 +181,42 @@ describe('checkCriterion', () => {
     assert.equal(checkCriterion(summaries).status, 'not-met')
   })
 
-  it('100명 회차가 없거나 모두 빠졌으면 판정하지 않음', () => {
+  it('100명 회차가 없거나 측정 문제로 모두 빠졌으면 판정하지 않음', () => {
     assert.equal(checkCriterion(summarizeUsers([run({ users: 50 })], 'shared')).status, 'no-runs')
     assert.equal(checkCriterion(summarizeUsers([run({ shared: false })], 'shared')).status, 'no-runs')
+  })
+
+  it('100명에 서버 문제 회차가 하나라도 있으면 나머지가 빨라도 미충족', () => {
+    const summaries = summarizeUsers([run({ rep: 1 }), run({ rep: 2 }), run({ rep: 3, podsChanged: true })], 'shared')
+    assert.deepEqual(checkCriterion(summaries), { status: 'server-failed', serverRuns: 1, runs: 3 })
   })
 })
 
 describe('exp1Report', () => {
   it('회차 표에 뺀 이유와 경고를 적고, shared면 성공 기준을 판정', () => {
     const text = exp1Report(
-      [run({ rep: 1 }), run({ rep: 2, podsChanged: true }, { event_loop_utilization: '0.7' })],
+      [run({ rep: 1 }), run({ rep: 2, portForwardLost: true }, { event_loop_utilization: '0.7' })],
       'shared',
     )
     assert.match(text, /\| 100 \| 1 \| O \| 10\.0 \/ 29\.0 \/ 29\.8 \| 0 \|/)
-    assert.match(text, /\| 100 \| 2 \| X \|.*\| 파드 바뀜, 측정 프로세스 바쁨 \|/)
-    assert.match(text, /\| 100 \| 1\/2 \|/)
+    assert.match(text, /\| 100 \| 2 \| X 측정 \|.*\| port-forward 끊김, 측정 프로세스 바쁨 \|/)
+    assert.match(text, /\| 100 \| 1\/2 \| 0\/2 \|/)
     assert.match(text, /성공 기준 2 \(100명 update p95 ≤ 200ms, 미도착 포함\): 충족/)
-    assert.match(text, /요약에서 뺀 회차 1개/)
+    assert.match(text, /측정 문제로 요약에서 뺀 회차 1개/)
+    assert.doesNotMatch(text, /서버 문제 회차/)
+  })
+
+  it('서버 문제 회차는 X 서버로 적고, 접속자 수별 표에 따로 셈', () => {
+    const restarted = { podsChanged: true, portForwardLost: true, shared: null }
+    const text = exp1Report(
+      [run({ rep: 1 }), run({ rep: 2, ...restarted }, { passed: 'false' }), ...[1, 2, 3].map((rep) => run({ users: 200, rep, ...restarted }))],
+      'shared',
+    )
+    assert.match(text, /\| 100 \| 2 \| X 서버 \|.*\| 수렴 실패, SHARED 확인 못 함, 파드 바뀜, port-forward 끊김 \|/)
+    assert.match(text, /\| 100 \| 1\/2 \| 1\/2 \|/)
+    assert.match(text, /\| 200 \| 0\/3 \| 3\/3 \| - \/ - \/ - \|/)
+    assert.match(text, /성공 기준 2 \(100명 update p95 ≤ 200ms, 미도착 포함\): 미충족 \(서버 문제 1\/2회: 파드 재시작 또는 수렴 실패\)/)
+    assert.match(text, /서버 문제 회차 4개/)
   })
 
   it('local은 성공 기준을 판정하지 않음', () => {
@@ -184,7 +227,7 @@ describe('exp1Report', () => {
 
   it('실행이 실패한 회차도 표에 남김', () => {
     const text = exp1Report([run({ summary: null, exitCode: 1 })], 'shared')
-    assert.match(text, /\| 100 \| 1 \| X \| - \| - \| - \| - \| - \/ - \| - \| - \| - \/ - \| 실행 실패 \(종료 코드 1\) \|/)
+    assert.match(text, /\| 100 \| 1 \| X 측정 \| - \| - \| - \| - \| - \/ - \| - \| - \| - \/ - \| 실행 실패 \(종료 코드 1\) \|/)
     assert.match(text, /판정 못 함/)
   })
 })
@@ -247,12 +290,17 @@ describe('CPU 제한', () => {
 
 describe('runsCsv', () => {
   it('회차 정보 뒤에 summary.csv 열을 그대로 붙임', () => {
-    const rows = parseCsv(runsCsv([run({ rep: 1 }), run({ rep: 2, summary: null, exitCode: 1, resultDir: null })], 'shared'))
-    assert.equal(rows.length, 2)
+    const rows = parseCsv(
+      runsCsv([run({ rep: 1 }), run({ rep: 2, summary: null, exitCode: 1, resultDir: null }), run({ rep: 3, podsChanged: true })], 'shared'),
+    )
+    assert.equal(rows.length, 3)
     assert.equal(rows[0].case, 'shared')
     assert.equal(rows[0].used, 'true')
+    assert.equal(rows[0].verdict, 'used')
     assert.equal(rows[0].update_p95_ms, '29')
     assert.equal(rows[1].used, 'false')
+    assert.equal(rows[1].verdict, 'measurement')
+    assert.equal(rows[2].verdict, 'server')
     assert.equal(rows[1].notes, '실행 실패 (종료 코드 1)')
     assert.equal(rows[1].update_p95_ms, '')
     assert.equal(rows[1].result_dir, '')
