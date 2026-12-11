@@ -30,6 +30,10 @@ const READY_TIMEOUT_MS = 120_000
 const UNLOAD_TIMEOUT_MS = 60_000
 // 편집 시작 뒤 SHARED를 확인하기까지 (모든 봇이 붙은 뒤라 바로 SHARED여야 하지만 JOIN 전파 여유를 둠)
 const SHARED_CHECK_DELAY_MS = 5_000
+// 회차가 끝난 뒤 파드 재시작을 다시 확인하기까지
+// 끝나기 직전에 응답을 멈춘 파드는 liveness 실패가 쌓이는 동안(10초마다 6번) 아직 재시작 전일 수 있음.
+// readiness(5초마다, 3번 실패)가 그 파드를 NotReady로 바꿀 시간을 기다린 뒤, 다시 Ready가 될 때까지 기다려 비교
+const RECHECK_DELAY_MS = 20_000
 const SYNC_LATENCY = 'editor_sync_latency_seconds'
 
 function readOptions() {
@@ -186,6 +190,17 @@ function podsChanged(before: readonly PodInfo[], after: readonly PodInfo[]): boo
   return key(before) !== key(after)
 }
 
+// 회차가 끝나고 RECHECK_DELAY_MS 뒤 두 파드가 다시 Ready가 되면 실행 전과 비교
+// READY_TIMEOUT_MS 안에 Ready로 돌아오지 않으면 서버가 버티지 못한 것으로 봄
+async function changedAfterSettle(k: Kube, before: readonly PodInfo[]): Promise<boolean> {
+  await sleep(RECHECK_DELAY_MS)
+  try {
+    return podsChanged(before, await readyEditorPods(k))
+  } catch {
+    return true
+  }
+}
+
 async function runOnce(options: Options, k: Kube, outDir: string, stamp: string, users: number, rep: number): Promise<Exp1Run> {
   const layout = layoutFor(users)
   const label = `u${users}-r${rep}`
@@ -225,12 +240,17 @@ async function runOnce(options: Options, k: Kube, outDir: string, stamp: string,
 
     const { code, resultDir } = await child.done
     const portForwardLost = forwards.some((forward) => forward.lost())
-    const podsAfter = await k.pods('editor')
-    const changed = podsChanged(pods, podsAfter)
+    // 서버 측 지연·CPU는 실행 직후에 읽음 (기다린 뒤에 읽으면 쉬는 시간까지 섞임)
     // 파드가 바뀌면 카운터가 처음부터 다시 쌓이므로 실행 전후 차이를 낼 수 없음
-    const latencyAfter = changed ? null : await syncLatency(k, pods)
-    const serverLatency = latencyBefore && latencyAfter ? histogramDiff(latencyAfter, latencyBefore) : null
-    const cpu = changed ? null : cpuDuring(cpuBefore, await readCpu(k, pods))
+    const changedAtEnd = podsChanged(pods, await k.pods('editor'))
+    const latencyAfter = changedAtEnd ? null : await syncLatency(k, pods)
+    const cpuAfter = changedAtEnd ? null : await readCpu(k, pods)
+    const changed = changedAtEnd || (await changedAfterSettle(k, pods))
+    if (changed && !changedAtEnd) {
+      console.log('  끝난 뒤 다시 확인: 편집 서버 파드가 재시작됨')
+    }
+    const serverLatency = !changed && latencyBefore && latencyAfter ? histogramDiff(latencyAfter, latencyBefore) : null
+    const cpu = changed ? null : cpuDuring(cpuBefore, cpuAfter)
 
     const read = (file: string) => (resultDir ? readFileSync(path.join(resultDir, file), 'utf8') : null)
     let summary: Record<string, string> | null = null
