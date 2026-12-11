@@ -65,6 +65,7 @@ keda:
 hpa:
 	kubectl --context $(CONTEXT) apply -f deploy/hpa/scaledobject.yaml
 
+# KEDA를 설치하지 않은 클러스터에는 ScaledObject 종류가 없어 delete가 오류로 끝나므로 넘어감 (HPA는 원래 꺼져 있음)
 hpa-off:
-	kubectl --context $(CONTEXT) delete -f deploy/hpa/scaledobject.yaml --ignore-not-found
+	@kubectl --context $(CONTEXT) delete scaledobject editor --ignore-not-found 2>/dev/null || true
 	kubectl --context $(CONTEXT) scale deployment/editor --replicas=2
