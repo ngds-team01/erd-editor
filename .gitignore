@@ -150,3 +150,6 @@ vite.config.ts.timestamp-*
 
 # 부하 봇 실행 결과 (실행마다 쌓여 커지므로 git에 올리지 않음, 보고서에 쓸 결과는 따로 보관)
 loadtest/results/
+
+# make kubeconfig로 꺼낸 클러스터 접속 파일 (인증서 포함)
+erd-kubeconfig.yaml

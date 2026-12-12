@@ -2,6 +2,12 @@
 kind: Cluster
 apiVersion: kind.x-k8s.io/v1alpha4
 name: erd
+# kubectl이 붙는 API 서버. 기본은 이 PC 안에서만 열림
+# 다른 PC(부하 생성 PC)에서 접속하려면 make up API_ADDRESS=<이 PC의 IP>로 만듦 (Makefile이 아래 127.0.0.1을 바꿔 넣음)
+# 포트를 고정해 두면 방화벽에서 열 포트가 매번 같음 (Docker Desktop 내장 쿠버네티스의 6443과 겹치지 않게 6550)
+networking:
+  apiServerAddress: 127.0.0.1
+  apiServerPort: 6550
 nodes:
   - role: control-plane
     image: kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5

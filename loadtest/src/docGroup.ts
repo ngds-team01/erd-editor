@@ -16,8 +16,10 @@ import {
 import type { ProbeLog } from './probe'
 
 export type DocGroupOptions = {
-  // 편집하는 봇·보내는 봇·관찰자가 붙는 주소 (HAProxy 입구)
+  // 편집하는 봇·관찰자가 붙는 주소 (HAProxy 입구)
   url: string
+  // 보내는 봇만 붙는 주소 (--sender-url, 지정하지 않으면 url과 같음)
+  senderUrl: string
   // 받는 봇만 붙는 주소 (--receiver-url, 지정하지 않으면 url과 같음)
   receiverUrl: string
   docId: string
@@ -36,9 +38,10 @@ export type DocGroupOptions = {
 
 // 지연 측정용 봇 두 개와 그 기록
 export type ProbeBots = {
-  // url(HAProxy)로 붙어 측정용 변경을 보내는 봇
+  // senderUrl로 붙어 측정용 변경을 보내는 봇
   sender: Bot
-  // receiverUrl로 붙어 받은 시각을 기록하는 봇, 다른 파드에 붙이면 Redis를 거치는 SHARED 경로를 잼
+  // receiverUrl로 붙어 받은 시각을 기록하는 봇
+  // 보내는 봇과 다른 파드에 붙이면 Redis를 거치는 SHARED 경로를 잼 (둘 중 하나라도 HAProxy로 붙으면 같은 파드일 수 있음)
   receiver: Bot
   updateLog: ProbeLog
   awarenessLog: ProbeLog
@@ -131,7 +134,7 @@ export async function createDocGroup(options: DocGroupOptions): Promise<DocGroup
 
 function createProbeBots(options: DocGroupOptions, senderIndex: number): ProbeBots {
   const common = { docId: options.docId, seed: options.seed, rate: options.rate }
-  const sender = createBot({ ...common, url: options.url, index: senderIndex })
+  const sender = createBot({ ...common, url: options.senderUrl, index: senderIndex })
   const receiver = createBot({ ...common, url: options.receiverUrl, index: senderIndex + 1 })
   // 경로마다 기록장을 따로 둠, 순번도 경로마다 1부터 셈
   const updateLog = createProbeLog('update')

@@ -7,6 +7,7 @@
 - `--scenario restore`는 봇을 모두 내보낸 뒤 서버 데이터만으로 복원한 문서가 나가기 전과 같은지, 빠진 연산이 몇 개인지 확인한다 (실험 2)
 - `--docs`로 여러 문서를 동시에 편집하고 문서마다 수렴을 판정한다 (실험 3)
 - `--stages`로 접속자 수를 단계적으로 늘리며 단계마다 지연·편집 수를 따로 잰다 (실험 1·3)
+- `npm run exp1`은 접속자 수별 실행을 반복하고 결과를 한 폴더에 모은다 (실험 1)
 
 - 봇은 `client/`의 코드를 그대로 쓴다: 문서 모델(`model/`), 재접속 규칙(`sync/reconnect.ts`), awareness 형식(`sync/presence.ts`)
 - 그래서 봇은 브라우저 클라이언트와 같은 모양의 편집·awareness를 보내고, 같은 간격으로 재접속한다 (contracts 4.3)
@@ -35,6 +36,8 @@ npm run bot -- --scenario restore --bots 10 --restore-wait 5 --name try-restore 
 npm run bot -- --bots 4 --probe --stages "10:60,50:60,100:60" --name try-stages   # 10 → 50 → 100명, 단계마다 60초
 ```
 
+Windows PowerShell 5.1에서는 `npm run … -- --옵션`의 `--`가 사라져 옵션이 전달되지 않는다 ("Unexpected argument"). `npm` 대신 `npm.cmd`로 실행한다 (예: `npm.cmd run exp1 -- --users 10 --reps 1`). 이때 Ctrl+C를 누르면 실행은 정리되고 끝난 뒤 "일괄 작업을 끝내시겠습니까 (Y/N)?"가 나오는데, Y를 누르면 된다.
+
 `npm run bot -- ` 뒤에 옵션을 붙인다 (`--` 뒤부터 봇에 전달됨).
 
 ### 옵션
@@ -54,7 +57,8 @@ npm run bot -- --bots 4 --probe --stages "10:60,50:60,100:60" --name try-stages 
 | `--settle` | `30` | 편집을 멈춘 뒤 수렴을 기다리는 최대 시간(초) |
 | `--probe` | 꺼짐 | 지연 측정. 보내는 봇 1개(`--url`)와 받는 봇 1개(`--receiver-url`)를 더 띄움 |
 | `--probe-interval` | `200` | 측정용 변경을 보내는 간격(ms). 200이면 초당 5개 |
-| `--receiver-url` | `--url`과 같음 | 받는 봇만 붙일 주소. 다른 파드의 port-forward 주소를 주면 파드 간(SHARED) 경로를 잼 |
+| `--sender-url` | `--url`과 같음 | 보내는 봇만 붙일 주소. `--receiver-url`과 다른 파드의 port-forward 주소를 주면 두 봇이 항상 서로 다른 파드에 붙음 |
+| `--receiver-url` | `--url`과 같음 | 받는 봇만 붙일 주소. 보내는 봇과 다른 파드의 port-forward 주소를 주면 파드 간(SHARED) 경로를 잼 |
 | `--name` | `run` | 결과 폴더 이름 뒤에 붙는 이름 (영문, 숫자, `_`, `-`) |
 | `--scenario` | `converge` | `converge`: 편집 → 수렴 확인 → 관찰자 확인. `restore`: 수렴 확인 뒤 봇을 모두 내보내고 기다렸다가 관찰자 확인 (아래 "실험 2") |
 | `--restore-wait` | Enter를 누를 때까지 | `restore`에서 봇이 모두 나간 뒤 관찰자가 접속하기까지 기다리는 시간(초). 0을 줘도 1초는 기다림 (서버가 문서를 메모리에서 내릴 시간) |
@@ -188,39 +192,38 @@ PASS · 문서 20개 모두 수렴 · 가장 늦은 문서 0.1초
 
 **PC 분리**: 제안서(표 5, 표 11)는 부하 생성 PC를 클러스터와 다른 PC로 정해 두었다. 같은 PC에서 돌리면 봇 프로세스들이 클러스터와 CPU를 나눠 써서 서버도 느려질 수 있다.
 - 중간 측정은 같은 PC로 수행할 수 있으나, **보고서에 쓸 최종 측정만 부하 PC를 분리**한다. 같은 PC로 잰 결과에는 같은 PC였음을 적는다
+- 두 PC를 잇는 방법은 저장소 최상위 README "부하 생성 PC 분리"
 - 결과는 PC 사양에 크게 좌우된다. 편집 서버 파드는 Node 스레드 하나라 코어 개수보다 코어 하나의 속도가 한계를 정하기 때문이다. **측정한 PC의 CPU 모델·코어 수를 결과와 함께 기록**한다
 
-## 받는 봇을 다른 파드에 붙이기
+## 보내는 봇과 받는 봇을 서로 다른 파드에 붙이기
 
 HAProxy는 문서 ID로 파드를 고르므로(`balance uri`, contracts 7.4) 같은 문서의 봇은 먼저 한 파드(홈 파드)에 붙는다.
 다만 `hash-balance-factor 125` 때문에 한 파드의 연결 수가 전체 평균의 125%를 넘으면 다음 연결은 다른 파드로 넘어간다.
-예를 들어 파드 2개에 봇 20개면 약 12개만 홈 파드에 붙고 나머지는 다른 파드에 붙어, `--receiver-url` 없이도 문서가 SHARED가 된다.
-그래서 보내는 봇(`--url`)이 어느 파드에 붙을지는 정할 수 없다. 받는 봇을 port-forward로 한 파드에 고정하고, 그 파드가 SHARED인지 확인한다.
+파드가 2개면 봇이 두 파드에 거의 번갈아 붙으므로, HAProxy로 붙는 봇이 어느 파드에 갈지는 정할 수 없다.
+
+그래서 받는 봇만 port-forward로 고정하면 보내는 봇이 받는 봇과 **같은 파드**에 붙는 실행이 섞인다.
+그 실행은 update가 Redis를 거치지 않고 파드 안에서 전달되는 경로를 잰다.
+봇이 두 파드에 나뉘면 보내는 봇이 어디 있든 두 파드 모두 `editor_docs{mode="shared"}`가 되므로, 지표로는 이 경우를 가려낼 수 없다.
+파드 간 경로를 재려면 **두 봇을 모두** port-forward로 서로 다른 파드에 고정한다 (`npm run exp1`은 이것을 회차마다 자동으로 함).
 
 ```bash
 # 1. 편집 서버 파드 이름 확인 (기본 2개)
 kubectl --context kind-erd get pods -l app=editor
 
-# 2. 그중 하나를 9001로 열어 둠 (이 터미널은 켜 둠, 끝나면 Ctrl+C)
-kubectl --context kind-erd port-forward pod/<파드 이름> 9001:8080
+# 2. 두 파드를 각각 9000, 9001로 열어 둠 (터미널 두 개, 끝나면 Ctrl+C)
+kubectl --context kind-erd port-forward pod/<파드 1> 9000:8080
+kubectl --context kind-erd port-forward pod/<파드 2> 9001:8080
 
 # 3. 다른 터미널에서 실행
-npm run bot -- --probe --receiver-url ws://localhost:9001/ws
+npm run bot -- --probe --sender-url ws://localhost:9000/ws --receiver-url ws://localhost:9001/ws
 ```
 
-**받는 봇이 홈 파드가 아닌지 확인**: 실행 중에(편집 단계) 열어 둔 파드의 지표를 본다.
-
-```bash
-curl -s localhost:9001/metrics | grep '^editor_docs'
-# editor_docs{mode="shared"} 1  → 다른 파드에 붙음, 파드 간 경로를 재는 중
-# editor_docs{mode="local"} 1   → 홈 파드에 붙음, port-forward를 다른 파드로 바꿔 다시 실행
-```
-
-- 문서 ID가 바뀌면 홈 파드도 바뀔 수 있으므로 실행마다 확인한다 (Grafana의 `editor_docs{mode="shared"}`로 봐도 됨)
+- 실행 중에(편집 단계) 두 파드 모두 `editor_docs{mode="shared"}`가 1인지 본다 (`curl -s localhost:9000/metrics | grep '^editor_docs'`, 9001도). 정식 봇이 한 파드에만 붙어 문서가 SHARED가 되지 않았다면 그 실행은 파드 간 경로를 재지 않은 것이다
 - 실행이 끝나 봇이 모두 나가면 서버가 문서를 메모리에서 내려 `editor_docs`는 0으로 돌아간다
-- port-forward는 대상 파드가 죽거나 재시작되면 같이 끊긴다. 받는 봇은 다시 붙을 곳이 없어 그 뒤의 측정값을 못 받으므로(미도착, 받는 봇만 해시가 달라 FAIL) 그 실행은 버리고 port-forward를 다시 연다
-- 같은 이유로 파드를 지우는 실험(실험 2)에서는 `--receiver-url`을 쓰지 않는다
-- `--docs`와 함께 쓰면 모든 문서의 받는 봇이 같은 파드에 붙는다. 문서마다 홈 파드가 다르므로, 그 파드가 홈 파드인 문서는 LOCAL 경로를 잰다. 여러 문서에서는 `--receiver-url` 없이 재는 것을 기본으로 한다
+- port-forward는 대상 파드가 죽거나 재시작되면 같이 끊긴다. 그 봇은 다시 붙을 곳이 없어 그 뒤의 측정값을 못 받거나 못 보내므로(미도착, 그 봇만 해시가 달라 FAIL) 그 실행은 버리고 port-forward를 다시 연다
+- 같은 이유로 파드를 지우는 실험(실험 2)에서는 `--sender-url`·`--receiver-url`을 쓰지 않는다
+- port-forward는 kube API 서버를 거치므로 HAProxy로 붙을 때보다 두 봇 모두에 지연이 조금 더해진다. 서버가 잰 파드 간 지연(`editor_sync_latency_seconds`)과 비교해 차이를 본다
+- `--docs`와 함께 쓰면 모든 문서의 보내는 봇·받는 봇이 같은 두 파드에 붙는다. 여러 문서에서는 두 옵션 없이 재는 것을 기본으로 한다
 
 ## 측정값을 믿어도 되는지
 
@@ -380,8 +383,30 @@ npm run bot -- --bots 50 --rate 1 --duration 300 --name converge-50-r1   # r2, r
 
 ### 실험 1. 접속자 수별 동기화 지연
 
-제안서 조건: 파드 2개, 문서 1개, 10·50·100·200명, 초당 1회 편집, 단계별 3분, 3회 반복. 받는 봇은 다른 파드에 붙인다.
-접속자 수 = `--bots` + `--load-bots` + 2(보내는 봇·받는 봇).
+제안서 조건: 파드 2개, 문서 1개, 10·50·100·200명, 초당 1회 편집, 단계별 3분, 3회 반복. 보내는 봇과 받는 봇은 같은 프로세스에서 서로 다른 파드에 접속한다.
+
+#### 한 번에 돌리기 (`npm run exp1`)
+
+제안서 조건대로 접속자 수마다 3회씩 돌리고 결과를 한 폴더에 모은다. 봇과 측정은 `npm run bot`을 그대로 하위 프로세스로 띄우고, 실행기는 kubectl 확인, port-forward, 결과 정리만 한다.
+
+```bash
+npm run exp1                                         # 10·50·100·200명 × 3회, 회차마다 180초 (약 1시간)
+npm run exp1 -- --url ws://<클러스터 PC IP>:8088/ws   # 클러스터가 다른 PC일 때 (저장소 최상위 README "부하 생성 PC 분리")
+npm run exp1 -- --users 10 --reps 1 --duration 30    # 짧게 동작 확인
+```
+
+| 옵션 | 기본값 | 설명 |
+| --- | --- | --- |
+| `--users` | `10,50,100,200` | 접속자 수 (아래 표에 있는 값만) |
+| `--reps` | `3` | 접속자 수마다 반복 수 |
+| `--duration` | `180` | 회차마다 편집 시간(초) |
+| `--rate` | `1` | 봇 1개의 초당 편집 수 |
+| `--rest` | `30` | 회차 사이 쉬는 시간(초), 앞 회차의 스냅샷·기록이 끝나도록 |
+| `--url` | `ws://localhost:8088/ws` | HAProxy 입구 (정식 봇·부하 봇이 붙음) |
+| `--sender-port`, `--receiver-port` | `9000`, `9001` | 보내는 봇·받는 봇이 쓸 이 PC의 port-forward 포트 |
+| `--context`, `--namespace` | `kind-erd`, `default` | kubectl 대상 |
+
+접속자 수마다 봇 구성 (접속자 = `--bots` + `--load-bots` + 보내는 봇·받는 봇 2개, 위 "봇 수 정하기"):
 
 | 접속자 | `--bots` | `--load-bots` | `--load-processes` |
 | --- | --- | --- | --- |
@@ -390,40 +415,64 @@ npm run bot -- --bots 50 --rate 1 --duration 300 --name converge-50-r1   # r2, r
 | 100명 | 4 | 94 | 3 |
 | 200명 | 2 | 196 | 6 |
 
-```bash
-# 공통: --rate 1 --duration 180 --probe --receiver-url ws://localhost:9001/ws
-npm run bot -- --bots 8                                         --rate 1 --duration 180 --probe --receiver-url ws://localhost:9001/ws --name exp1-shared-10
-npm run bot -- --bots 4 --load-bots 44  --load-processes 2 --rate 1 --duration 180 --probe --receiver-url ws://localhost:9001/ws --name exp1-shared-50
-npm run bot -- --bots 4 --load-bots 94  --load-processes 3 --rate 1 --duration 180 --probe --receiver-url ws://localhost:9001/ws --name exp1-shared-100
-npm run bot -- --bots 2 --load-bots 196 --load-processes 6 --rate 1 --duration 180 --probe --receiver-url ws://localhost:9001/ws --name exp1-shared-200
+**실행 전**
+- `make hpa-off`로 HPA를 끄고 편집 서버 파드를 2개로 둔다. 아니면 실행기가 시작하지 않는다
+- 브라우저로 문서를 열어 두지 않는다. 회차마다 앞 회차 문서가 모든 파드에서 내려가기를 기다리므로, 열린 문서가 있으면 1분 뒤 멈춘다
+- 보고서용 실행은 커밋한 뒤, 같은 커밋으로 클러스터 PC에서 `make server`로 빌드한 클러스터로 돌린다
 
-# 파드 1개 기준값 (LOCAL): 파드를 1개로 줄이고 --receiver-url 없이
-# (파드 2개에서는 봇이 많으면 다른 파드로도 나뉘어 LOCAL이 되지 않음, 위 "받는 봇을 다른 파드에 붙이기")
-kubectl --context kind-erd scale deployment/editor --replicas=1
-npm run bot -- --bots 8 --rate 1 --duration 180 --probe --name exp1-local-10
-kubectl --context kind-erd scale deployment/editor --replicas=2
-```
+**회차마다 하는 일**
+1. 편집 서버 파드 2개가 Ready가 되고, 앞 회차 문서가 모든 파드에서 내려가기를 기다림
+2. 두 파드에 port-forward를 열고 보내는 봇 → 파드 1, 받는 봇 → 파드 2로 고정 (위 "보내는 봇과 받는 봇을 서로 다른 파드에 붙이기")
+3. 봇 실행. 편집을 시작하고 5초 뒤 두 파드 모두 `editor_docs{mode="shared"}`인지 확인
+4. 끝난 뒤 확인: port-forward가 끊겼는지, 파드 이름이나 재시작 수가 바뀌었는지. 20초 뒤 두 파드가 다시 Ready가 되면 한 번 더 비교 (끝나기 직전에 응답을 멈춘 파드는 liveness가 실패를 쌓는 약 1분 동안 아직 재시작 전일 수 있음)
+5. 실행 전후 차이로 서버 측 파드 간 지연(`editor_sync_latency_seconds`)과 파드별 CPU 제한(`cpu.stat`)을 기록
+
+**결과**: `results/exp1-{시각}/`. `report.md`와 `runs.csv`는 회차마다 다시 써서, 중간에 멈춰도 그때까지의 결과가 남는다.
+
+| 파일 | 내용 |
+| --- | --- |
+| `report.md` | 회차별 표, 접속자 수별 요약, 성공 기준 2 판정. 머리말에 커밋, 조건, 부하 PC·클러스터 PC 사양 |
+| `runs.csv` | 회차마다 한 줄: 접속자 수, 회차, 요약에 썼는지(`used`), 판정(`verdict`: `used`·`measurement`·`server`)과 이유, 서버 측 지연(`server_sync_*`), CPU 제한(`cpu_*`), 그 뒤로 하위 실행의 `summary.csv` 열 |
+| `meta.json` | 실행 설정, 커밋 SHA·커밋 안 한 변경 여부, 파드별 이미지·imageID·resources, 레플리카 수, 부하 PC 사양(`loadPc`), 클러스터 PC의 CPU 모델과 노드별 CPU·메모리(`clusterPc`) |
+| `*.log` | 회차마다의 봇 출력 |
+
+하위 실행의 원본 CSV는 평소처럼 `results/{시각}-exp1-u{접속자}-r{회차}/`에 남는다.
+
+**`report.md` 읽기**
+- **요약에 씀**: 문제가 없으면 O. 아래 경우는 접속자 수별 요약의 표본에서 빼고, 지연은 회차별 표에만 남긴다
+  - **X 서버** (서버 문제): 서버가 그 접속자 수를 버티지 못한 결과. 접속자 수별 표의 "서버 문제" 열에 따로 센다
+    - 파드 바뀜: 실행 중이나 끝난 직후 재시작(liveness, OOMKilled 등)이나 삭제가 있었음 (위 "서버가 감당하지 못할 때")
+    - 수렴 실패
+  - **X 측정** (측정 문제): 측정을 제대로 하지 못한 것. 다시 재면 된다
+    - SHARED 아님 또는 확인 못 함: 파드 간 경로를 재지 못한 것
+    - port-forward 끊김, 실행 실패
+  - 둘 다 있으면 서버 문제로 본다. 파드가 재시작되면 port-forward도 끊기고 SHARED도 확인하지 못하기 때문이다
+- **비고의 바쁨 표시**: 측정 프로세스나 부하 프로세스의 바쁜 시간이 50%를 넘음. 요약에서 빼지는 않지만 측정이 부풀었거나 편집 속도를 다 못 냈을 수 있다 (위 "측정값을 믿어도 되는지")
+- **접속자 수별 요약**: 쓸 수 있는 회차의 표본을 모두 모아 백분위를 한 번에 계산한다. 회차마다의 p95를 평균하지 않는다
+- **성공 기준 2**: 100명 요약의 update p95 ≤ 200ms. 단계 부하의 판정과 같이 미도착을 끝내 오지 않은 것으로 치고 보낸 개수 전체로 계산한다. 100명 회차 중 서버 문제가 하나라도 있으면 나머지 회차와 관계없이 미충족이다
+- **서버 측 파드 간 지연**: 서버가 다른 파드의 update를 받은 순간까지만 잰 값이라 봇이 잰 update 지연보다 작거나 같아야 한다. 차이가 크면 port-forward나 봇 쪽에서 더해진 지연이다. 히스토그램 버킷 경계로 추정한 값이라 대략적인 비교에만 쓴다
+- **CPU 제한**: 편집 서버 파드는 CPU 1코어·메모리 1Gi로 고정되어 있다 (`deploy/k8s/editor.yaml`). 표에는 가장 오래 멈춘 파드의 값이 나온다
+  - 평균 사용이 1코어에 가깝고 멈춘 시간이 길면, 지연에 CPU limit 때문에 기다린 시간이 섞인 것이다. limit을 2코어로 올려 같은 접속자 수로 다시 재고 비교한다
+  - 메모리가 1Gi를 넘으면 파드가 OOMKilled로 재시작되어 "파드 바뀜"(서버 문제)으로 나온다. 실험 전 200명에서 `process_resident_memory_bytes`를 확인한다
+
+#### 단계로 돌리기
 
 네 접속자 수를 한 실행에서 단계로 돌릴 수도 있다 (위 "단계 부하"). `--bots`는 모든 단계에 같으므로 200명 기준인 2로 둔다.
 
 ```bash
-# 처음부터 4명(--bots 2 + 측정 봇 2), 부하 봇 6 → 46 → 96 → 196개
-npm run bot -- --bots 2 --rate 1 --probe --receiver-url ws://localhost:9001/ws --stages "10:180,50:180,100:180,200:180" --name exp1-shared-stages
+# 처음부터 4명(--bots 2 + 측정 봇 2), 부하 봇 6 → 46 → 96 → 196개. port-forward 두 개는 위 "보내는 봇과 받는 봇을 서로 다른 파드에 붙이기"처럼 열어 둠
+npm run bot -- --bots 2 --rate 1 --probe --sender-url ws://localhost:9000/ws --receiver-url ws://localhost:9001/ws --stages "10:180,50:180,100:180,200:180" --name exp1-stages
 ```
 
 - 단계별 p95는 `stages.csv`, 기준을 넘은 첫 단계는 `summary.csv`의 `first_over_limit_users`로 본다
-- 따로 돌린 실행과 달리 앞 단계에서 만든 테이블이 문서에 남아 있어, 뒤 단계일수록 문서가 크다. 접속자 수마다 새 문서에서 잰 값이 필요하면 위처럼 따로 돌린다
+- 앞 단계에서 만든 테이블이 문서에 남아 있어 뒤 단계일수록 문서가 크다. 그래서 `npm run exp1`은 접속자 수마다 새 문서에서 따로 돌린다 (제안서의 "단계별 3분"을 접속자 수마다 3분으로 봄)
 - 부하 프로세스는 단계마다 늘어난 만큼 더해져 200명 단계에서 9개다 (`--load-per-process`로 조절)
-
-- 실행마다 `editor_docs{mode="shared"}`가 1인지 확인하고 (위 "받는 봇을 다른 파드에 붙이기"), 아니면 그 실행은 버린다
-- `summary.csv`의 `update_p95_ms`, `awareness_p95_ms`와 함께 `event_loop_utilization`(측정 프로세스), `load_event_loop_utilization_max`(부하 프로세스), `load_actions`(요청한 편집을 다 했는지)를 본다 (위 "측정값을 믿어도 되는지")
-- 서버 지표 `editor_sync_latency_seconds`는 파드 간 구간만 재므로 봇이 잰 update 지연보다 작거나 같아야 한다
-- 200명은 부하 프로세스가 6개라 클러스터와 같은 PC에서는 CPU가 모자랄 수 있다 (위 "PC 분리")
-- 실행마다 편집 서버 파드가 재시작되지 않았는지 확인한다 (위 "서버가 감당하지 못할 때"). 재시작이 있었으면 그 실행의 지연은 따로 기록한다
 
 ### 실험 2. 파드 강제 종료 복구
 
 제안서 목표: 장애 복구(재접속 시간) p95 ≤ 5초, 편집 유실 0건.
+
+실험 2 결과는 편집 서버 파드의 resources(CPU 1코어 · 메모리 1Gi, `deploy/k8s/editor.yaml`)를 고정하기 전에 잰 값이다.
 
 #### 한 번에 돌리기 (`npm run exp2`)
 
@@ -593,7 +642,7 @@ npm run bot -- --bots 3 --rate 1 --probe --stage-by docs --stages "50:180,100:18
 ## 개발
 
 ```bash
-npm test           # 테스트 (편집·수렴, 재접속 규칙·시간, 복원 비교, 문서 묶음, 지연 측정, 이벤트 루프, 결과 파일, 단계 부하 계산, 부하 봇·부하 프로세스는 테스트 안의 작은 서버로)
+npm test           # 테스트 (편집·수렴, 재접속 규칙·시간, 복원 비교, 문서 묶음, 지연 측정, 이벤트 루프, 결과 파일, 단계 부하 계산, 실험 1 결과 정리, 지표·cpu.stat 읽기, port-forward, 부하 봇·부하 프로세스는 테스트 안의 작은 서버로)
 npm run typecheck  # 타입 검사 (client 코드 포함)
 ```
 
@@ -616,6 +665,9 @@ npm run typecheck  # 타입 검사 (client 코드 포함)
 | `src/reconnect.ts` | client의 재접속 규칙을 봇 provider에 연결 |
 | `src/reconnectTime.ts` | 끊김부터 다시 동기화까지의 재접속 시간 기록 |
 | `src/restore.ts` | 문서 상태(clock·삭제 수) 적기와 빠진 연산 수 계산 |
+| `src/exp1.ts` | 실험 1 실행기: 접속자 수별 실행을 반복하며 `index.ts`를 하위 프로세스로 돌리고, 회차마다 port-forward·SHARED·파드 변화·서버 측 지연·CPU 제한을 확인해 결과를 한 폴더에 모음 |
+| `src/exp1Report.ts` | 실험 1 결과 정리: 접속자 수별 봇 구성, 회차 판정(사용·측정 문제·서버 문제), 접속자 수별 요약, 성공 기준 2 판정, 결과 표 |
+| `src/kube.ts` | 실험 1 실행기의 kubectl 도우미: 파드 정보, 지표·히스토그램·`cpu.stat` 읽기, port-forward, 하위 실행, 실행 정보 |
 | `src/exp2.ts` | 실험 2 실행기: 파드 삭제를 반복하며 `index.ts`를 하위 프로세스로 돌리고 결과를 한 폴더에 모음 |
 | `src/exp2Report.ts` | 실험 2 결과 정리: 끊김을 삭제별로 나누기, 서버 복원 로그 읽기, 결과 표 |
 | `src/model.ts`, `src/presence.ts` | client 코드를 그대로 다시 내보냄 |
