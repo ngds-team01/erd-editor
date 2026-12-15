@@ -604,22 +604,23 @@ kubectl --context kind-erd get pods -l app=editor -w
 
 ### 실험 3. 라우팅 전략 비교 · 스케일아웃
 
-전파 방식은 서버 환경 변수 `PROPAGATION_MODE`로 바꾼다 (contracts 5.4).
+방식은 최상위 Makefile로 바꾼다. HAProxy 라우팅과 전파 방식(`PROPAGATION_MODE`, contracts 5.4)이 함께 바뀐다 (최상위 README "실험 3 방식 전환").
 
 ```bash
-# 기존 방식 A: 항상 발행
-kubectl --context kind-erd set env deployment/editor PROPAGATION_MODE=broadcast
-# 제안 방식 B: 피어가 있을 때만 발행 (기본)
-kubectl --context kind-erd set env deployment/editor PROPAGATION_MODE=adaptive
+# 기존 방식 A: 임의 분산 + 항상 발행
+make -C .. exp-a PODS=4
+# 제안 방식 B: 문서 친화 라우팅 + 피어가 있을 때만 발행 (기본)
+make -C .. exp-b PODS=4
+# B에서 HAProxy 상한만 2배 (비교용)
+make -C .. exp-b2 PODS=4
 ```
 
-- 바꾼 뒤 파드가 다시 뜨면(`make status`) 같은 봇 명령으로 지연을 잰다
+- make가 끝나면 같은 봇 명령으로 잰다 (`kubectl set env`로는 라우팅이 안 바뀜)
 
 문서가 하나면 두 방식의 Redis 부하 차이가 거의 드러나지 않으므로 여러 문서에 사용자를 나눠 편집한다.
 접속자 수 = `--docs` × (`--bots` + 2), 예를 들어 `--docs 20 --bots 3 --probe`면 문서 20개 × 5명 = 100명이다.
 
 ```bash
-kubectl --context kind-erd scale deployment/editor --replicas=4
 npm run bot -- --docs 20 --bots 3 --rate 1 --duration 180 --probe --name exp3-adaptive-20x5
 ```
 
@@ -636,8 +637,8 @@ make -C .. hpa   # 저장소 최상위 Makefile. 파드 수를 고정해 비교�
 npm run bot -- --bots 3 --rate 1 --probe --stage-by docs --stages "50:180,100:180,200:180" --name exp3-adaptive-stages
 ```
 
-- 같은 `--stages`를 `PROPAGATION_MODE` 두 가지로 돌려 단계별 지연(`stages.csv`)과 `max_actions_per_s`를 비교한다
-- Redis 명령 수(`INFO commandstats`), Redis CPU, HAProxy 임의 분산 설정은 loadtest 밖(인프라)에서 준비한다
+- 같은 `--stages`를 A·B 두 방식으로 돌려 단계별 지연(`stages.csv`)과 `max_actions_per_s`를 비교한다
+- Redis 지표는 `monitoring/redis_stats.py`, 전체 실행은 `monitoring/exp3_run.sh` (최상위 README "실험 3 방식 전환")
 
 ## 개발
 

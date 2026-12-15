@@ -9,8 +9,10 @@ KEDA_VERSION := 2.21.1
 API_ADDRESS  := 127.0.0.1
 # 다른 PC로 옮길 kubectl 접속 파일 (인증서가 들어 있으므로 git에 올리지 않음, .gitignore)
 KUBECONFIG_OUT := erd-kubeconfig.yaml
+# 실험 3 편집 서버 파드 수 (make exp-a PODS=4)
+PODS         ?= 2
 
-.PHONY: up down status server deploy reset grafana client worker keda hpa hpa-off kubeconfig
+.PHONY: up down status server deploy reset grafana client worker keda hpa hpa-off kubeconfig exp-a exp-b exp-b2
 
 up:
 	@kind get clusters 2>/dev/null | grep -qx $(CLUSTER_NAME) || \
@@ -69,3 +71,17 @@ hpa:
 hpa-off:
 	@kubectl --context $(CONTEXT) delete scaledobject editor --ignore-not-found 2>/dev/null || true
 	kubectl --context $(CONTEXT) scale deployment/editor --replicas=2
+
+# 실험 3: 방식 전환 + 편집 서버 파드 수 고정
+# exp-a: 임의 분산 + 전체 전파, exp-b: 제안 방식 (make deploy와 같음), exp-b2: 제안 방식에서 HAProxy 상한만 2배
+exp-a:  EXP_DIR := deploy/exp3-a
+exp-b:  EXP_DIR := deploy/k8s
+exp-b2: EXP_DIR := deploy/exp3-b2
+exp-a exp-b exp-b2:
+	@kubectl --context $(CONTEXT) delete scaledobject editor --ignore-not-found 2>/dev/null || true
+	kubectl --context $(CONTEXT) apply -k $(EXP_DIR)
+	kubectl --context $(CONTEXT) scale deployment/editor --replicas=$(PODS)
+	kubectl --context $(CONTEXT) rollout status deployment/haproxy --timeout=300s
+	kubectl --context $(CONTEXT) rollout status deployment/editor --timeout=300s
+	@echo "HAProxy 갱신 대기 10초"
+	@sleep 10

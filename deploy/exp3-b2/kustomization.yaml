@@ -1,0 +1,10 @@
+# 실험 3 방식 B, HAProxy 상한 2배 (make exp-b2)
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../k8s
+configMapGenerator:
+  - name: haproxy-config
+    behavior: replace
+    files:
+      - haproxy.cfg

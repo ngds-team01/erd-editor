@@ -60,6 +60,9 @@ spec:
               value: erd-snapshots
             - name: AWS_REGION
               value: us-east-1
+            # contracts 5.4 (실험 3 방식 A는 broadcast)
+            - name: PROPAGATION_MODE
+              value: adaptive
           envFrom:
             - secretRef:
                 name: s3-credentials
