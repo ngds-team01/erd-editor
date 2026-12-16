@@ -188,13 +188,13 @@ def main():
     runs = [run for d in dirs for run in read_csv(os.path.join(d, "runs.csv"))]
     groups, counts = collect(runs)
 
-    # 계획한 회차 수: (방식, 파드 수) → 회차
+    # 계획한 회차 수: (방식, 파드 수) → 회차 (빠진 회차만 다른 폴더로 다시 돌릴 수 있어 더하지 않고 큰 값)
     plans = [plan for plan in (read_plan(d) for d in dirs) if plan]
     planned = defaultdict(int)
     for plan in plans:
         for mode in plan["modes"]:
             for pods in plan["pods"]:
-                planned[(mode, pods)] += plan["reps"]
+                planned[(mode, pods)] = max(planned[(mode, pods)], plan["reps"])
 
     # 표의 줄은 계획한 조건 + 실제 결과 (빠진 단계·실패한 조건도 "-"로 남김)
     keys = set(counts) | set(planned)
