@@ -604,22 +604,23 @@ kubectl --context kind-erd get pods -l app=editor -w
 
 ### 실험 3. 라우팅 전략 비교 · 스케일아웃
 
-전파 방식은 서버 환경 변수 `PROPAGATION_MODE`로 바꾼다 (contracts 5.4).
+방식은 최상위 Makefile로 바꾼다. HAProxy 라우팅과 전파 방식(`PROPAGATION_MODE`, contracts 5.4)이 함께 바뀐다 (최상위 README "실험 3 방식 전환").
 
 ```bash
-# 기존 방식 A: 항상 발행
-kubectl --context kind-erd set env deployment/editor PROPAGATION_MODE=broadcast
-# 제안 방식 B: 피어가 있을 때만 발행 (기본)
-kubectl --context kind-erd set env deployment/editor PROPAGATION_MODE=adaptive
+# 기존 방식 A: 임의 분산 + 항상 발행
+make -C .. exp-a PODS=4
+# 제안 방식 B: 문서 친화 라우팅 + 피어가 있을 때만 발행 (기본)
+make -C .. exp-b PODS=4
+# B에서 HAProxy 상한만 2배 (비교용)
+make -C .. exp-b2 PODS=4
 ```
 
-- 바꾼 뒤 파드가 다시 뜨면(`make status`) 같은 봇 명령으로 지연을 잰다
+- make가 끝나면 같은 봇 명령으로 잰다 (`kubectl set env`로는 라우팅이 안 바뀜)
 
 문서가 하나면 두 방식의 Redis 부하 차이가 거의 드러나지 않으므로 여러 문서에 사용자를 나눠 편집한다.
 접속자 수 = `--docs` × (`--bots` + 2), 예를 들어 `--docs 20 --bots 3 --probe`면 문서 20개 × 5명 = 100명이다.
 
 ```bash
-kubectl --context kind-erd scale deployment/editor --replicas=4
 npm run bot -- --docs 20 --bots 3 --rate 1 --duration 180 --probe --name exp3-adaptive-20x5
 ```
 
@@ -636,8 +637,37 @@ make -C .. hpa   # 저장소 최상위 Makefile. 파드 수를 고정해 비교�
 npm run bot -- --bots 3 --rate 1 --probe --stage-by docs --stages "50:180,100:180,200:180" --name exp3-adaptive-stages
 ```
 
-- 같은 `--stages`를 `PROPAGATION_MODE` 두 가지로 돌려 단계별 지연(`stages.csv`)과 `max_actions_per_s`를 비교한다
-- Redis 명령 수(`INFO commandstats`), Redis CPU, HAProxy 임의 분산 설정은 loadtest 밖(인프라)에서 준비한다
+- 같은 `--stages`를 A·B 두 방식으로 돌려 단계별 지연(`stages.csv`)과 `max_actions_per_s`를 비교한다
+- Redis 지표는 `monitoring/redis_stats.py`, 전체 실행은 `monitoring/exp3_run.sh` (최상위 README "실험 3 방식 전환")
+
+결과 (커밋 `094fc5b`, Intel Core Ultra 7 155H 22스레드 · 메모리 32GB, Windows · WSL2(15GB) · kind, 봇과 클러스터는 같은 PC):
+
+문서당 5명, 50 → 100 → 200명(단계마다 180초), 조건마다 3회 평균
+
+초당 Redis 작업량 (pubsub_in + pubsub_out + xadd, A / B 1.25배 / B 2배)
+
+| 파드 | 50명 | 100명 | 200명 |
+| --- | --- | --- | --- |
+| 8 | 1322 / 1013 / 521 | 2603 / 1703 / 652 | 5188 / 2537 / 756 |
+| 4 | 1126 / 605 / 276 | 2264 / 802 / 314 | 4534 / 1254 / 400 |
+| 2 | 723 / 311 / 40 | 1449 / 562 / 80 | 2903 / 669 / 163 |
+
+A 대비 감소율 (B 1.25배 / B 2배)
+
+| 파드 | 50명 | 100명 | 200명 |
+| --- | --- | --- | --- |
+| 8 | 23% / 61% | 35% / 75% | 51% / 85% |
+| 4 | 46% / 75% | 65% / 86% | 72% / 91% |
+| 2 | 57% / 94% | 61% / 94% | 77% / 94% |
+
+- 성공 기준 5 (파드 4·8 모든 단계에서 50% 이상 감소): 1.25배 미달 (최소 23%), 2배 달성 (61~91%)
+- 1.25배는 파드당 접속자가 적으면 같은 문서가 여러 파드로 나뉨 (파드 8 · 50명 문서당 파드 수 A 4.5 / 1.25배 3.3 / 2배 2.0)
+- 초당 편집 수는 세 방식이 같음 (26 · 52 · 104회). 편집당 작업량은 A만 파드가 늘수록 커짐 (28 → 43 → 50)
+- Redis 쪽에서 잰 송신량도 같은 방향 (2배에서 62~89% 감소)
+- 지연은 거의 같음 (update p95 1.4~3.4ms), 27개 조건 모두 3회 PASS
+- 2배는 한 파드에 연결이 몰림 (파드 연결 최대/평균 최대 1.93). 가장 바쁜 파드의 CPU는 그래도 A보다 낮음
+- HPA (1.25배, 파드 2개에서 시작): 100명에서 4개 (결정 12초, 준비 17초), 200명에서 7개 (결정·준비 10초)
+- B 1.25배 · 파드 2는 1회 뒤 중단돼 나머지 2회를 따로 돌려 합침. 1.25배는 회차 간 편차가 큼 (파드 2 · 50명: 520 / 242 / 172)
 
 ## 개발
 

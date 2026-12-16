@@ -1,0 +1,24 @@
+# 실험 3 방식 A: 임의 분산 + 전체 전파 (make exp-a)
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../k8s
+configMapGenerator:
+  - name: haproxy-config
+    behavior: replace
+    files:
+      - haproxy.cfg
+patches:
+  - patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: editor
+      spec:
+        template:
+          spec:
+            containers:
+              - name: editor
+                env:
+                  - name: PROPAGATION_MODE
+                    value: broadcast
